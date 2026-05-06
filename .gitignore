@@ -1,0 +1,40 @@
+# ROS 2 / colcon build artifacts
+robot_ws/build/
+robot_ws/install/
+robot_ws/log/
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Models / data (don't commit large blobs)
+*.onnx
+*.gguf
+*.bin
+*.pt
+*.pth
+maps/
+bags/
+*.bag
+*.db3
