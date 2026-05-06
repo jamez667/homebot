@@ -1,0 +1,10 @@
+rplidar_node:
+  ros__parameters:
+    channel_type: serial
+    serial_port: /dev/rplidar     # udev symlink; falls back via launch arg
+    serial_baudrate: 460800       # C1: 460800
+    frame_id: laser
+    inverted: false
+    angle_compensate: true
+    scan_mode: Standard           # C1 supports: Standard
+    topic_name: scan
