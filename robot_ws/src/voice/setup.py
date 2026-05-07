@@ -22,6 +22,7 @@ setup(
         "console_scripts": [
             f"voice_node = {package_name}.voice_node:main",
             f"llm_service_node = {package_name}.llm_service_node:main",
+            f"tts_service_node = {package_name}.tts_service_node:main",
         ],
     },
 )
