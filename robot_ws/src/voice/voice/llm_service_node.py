@@ -1,19 +1,33 @@
-"""LLM service node — wraps a local Ollama server.
+"""LLM service node — Gemini (online) with local Ollama (offline) fallback.
 
-Subscribes to /llm/request (std_msgs/String, JSON-encoded payload) and
-publishes a response on /llm/response. The JSON payload format is:
+Subscribes to /llm/request (std_msgs/String, JSON) and publishes the
+response on /llm/response. Routes between two backends:
 
-    request:  {"prompt": "...", "system": "..." (optional)}
-    response: {"text": "...", "prompt_tokens": N, "response_tokens": N,
-               "gen_ms": N, "ok": true} or {"ok": false, "error": "..."}
+  - online (preferred): Google Gemini via google-genai SDK
+  - local (fallback):   local Ollama HTTP at 127.0.0.1:11434
 
-Topic-based for v0; will likely promote to a proper srv (Generate.srv in
-homebot_msgs) once multiple voice services are wired together.
+Selection logic:
+  - per-request "provider": "online" | "local" | "auto" (default "auto")
+  - "auto" tries online first if GEMINI_API_KEY is set; on any error
+    (timeout, connection, API rejection) falls back to local
+  - explicit "online" with no key, or with a network failure, errors out
+
+Wire format:
+  request:  {"prompt": "...",
+             "system":   "..." (optional),
+             "provider": "auto" | "online" | "local" (optional)}
+  response: {"ok": true, "text": "...",
+             "provider": "gemini" | "ollama",
+             "model": "...",
+             "prompt_tokens": N, "response_tokens": N,
+             "wall_ms": N}
+            or {"ok": false, "error": "..."}
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -27,13 +41,34 @@ class LLMServiceNode(Node):
     def __init__(self) -> None:
         super().__init__("llm_service_node")
 
-        self.declare_parameter("model", "qwen2.5:3b")
+        self.declare_parameter("local_model", "qwen2.5:1.5b")
         self.declare_parameter("ollama_url", "http://127.0.0.1:11434")
-        self.declare_parameter("timeout_s", 120.0)
+        self.declare_parameter("ollama_timeout_s", 120.0)
+        self.declare_parameter("cloud_model", "gemini-2.5-flash")
+        self.declare_parameter("cloud_timeout_s", 30.0)
 
-        self._model: str = self.get_parameter("model").value
-        self._url: str = self.get_parameter("ollama_url").value
-        self._timeout: float = self.get_parameter("timeout_s").value
+        self._local_model: str = self.get_parameter("local_model").value
+        self._ollama_url: str = self.get_parameter("ollama_url").value
+        self._ollama_timeout: float = self.get_parameter("ollama_timeout_s").value
+        self._cloud_model: str = self.get_parameter("cloud_model").value
+        self._cloud_timeout: float = self.get_parameter("cloud_timeout_s").value
+
+        self._gemini_client = None
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if api_key:
+            try:
+                from google import genai
+
+                self._gemini_client = genai.Client(api_key=api_key)
+                self.get_logger().info(
+                    f"Gemini client ready: model={self._cloud_model}"
+                )
+            except Exception as e:
+                self.get_logger().warn(f"Gemini client init failed: {e}")
+        else:
+            self.get_logger().info(
+                "GEMINI_API_KEY not set; only local path available"
+            )
 
         self._pub = self.create_publisher(String, "/llm/response", 10)
         self._sub = self.create_subscription(
@@ -41,7 +76,9 @@ class LLMServiceNode(Node):
         )
 
         self.get_logger().info(
-            f"llm_service_node ready: model={self._model}, ollama={self._url}"
+            f"llm_service_node ready: local={self._local_model}, "
+            f"cloud={self._cloud_model}, "
+            f"online={'available' if self._gemini_client else 'disabled'}"
         )
 
     def _on_request(self, msg: String) -> None:
@@ -55,40 +92,102 @@ class LLMServiceNode(Node):
             return
 
         prompt = req["prompt"]
-        system = req.get("system")
         if not isinstance(prompt, str) or not prompt.strip():
             self._publish_error("prompt must be a non-empty string")
             return
-
-        self.get_logger().info(f"generate: {prompt!r}")
-        try:
-            result = self._generate(prompt, system)
-        except Exception as e:
-            self._publish_error(f"ollama call failed: {e}")
+        system = req.get("system")
+        provider = req.get("provider", "auto")
+        if provider not in {"auto", "online", "local"}:
+            self._publish_error(
+                f"provider must be one of 'auto', 'online', 'local'; got {provider!r}"
+            )
             return
 
-        self._publish(result)
+        self.get_logger().info(f"generate ({provider}): {prompt!r}")
 
-    def _generate(self, prompt: str, system: str | None) -> dict:
-        payload: dict = {"model": self._model, "prompt": prompt, "stream": False}
+        order = self._provider_order(provider)
+        last_error: str | None = None
+        for backend in order:
+            try:
+                if backend == "online":
+                    if not self._gemini_client:
+                        raise RuntimeError("Gemini not configured (GEMINI_API_KEY unset)")
+                    result = self._gemini(prompt, system)
+                else:
+                    result = self._ollama(prompt, system)
+                self._publish(result)
+                return
+            except Exception as e:
+                msg_text = f"{backend} failed: {e}"
+                self.get_logger().warn(msg_text)
+                last_error = msg_text
+                # only fall through if more backends remain
+                continue
+        self._publish_error(f"all backends failed; last: {last_error}")
+
+    def _provider_order(self, provider: str) -> list[str]:
+        if provider == "online":
+            return ["online"]
+        if provider == "local":
+            return ["local"]
+        # auto: prefer online when configured, else go straight to local
+        return ["online", "local"] if self._gemini_client else ["local"]
+
+    def _gemini(self, prompt: str, system: str | None) -> dict:
+        from google.genai import types  # local import keeps non-online path light
+
+        config_kwargs: dict = {}
+        if system:
+            config_kwargs["system_instruction"] = system
+        config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
+
+        t0 = time.monotonic()
+        resp = self._gemini_client.models.generate_content(
+            model=self._cloud_model,
+            contents=prompt,
+            config=config,
+        )
+        wall_ms = (time.monotonic() - t0) * 1000.0
+
+        usage = getattr(resp, "usage_metadata", None)
+        prompt_tokens = getattr(usage, "prompt_token_count", 0) if usage else 0
+        response_tokens = getattr(usage, "candidates_token_count", 0) if usage else 0
+
+        return {
+            "ok": True,
+            "text": (resp.text or "").strip(),
+            "provider": "gemini",
+            "model": self._cloud_model,
+            "prompt_tokens": int(prompt_tokens or 0),
+            "response_tokens": int(response_tokens or 0),
+            "wall_ms": int(wall_ms),
+        }
+
+    def _ollama(self, prompt: str, system: str | None) -> dict:
+        payload: dict = {
+            "model": self._local_model,
+            "prompt": prompt,
+            "stream": False,
+        }
         if system:
             payload["system"] = system
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
-            f"{self._url}/api/generate",
+            f"{self._ollama_url}/api/generate",
             data=body,
             headers={"Content-Type": "application/json"},
         )
         t0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+        with urllib.request.urlopen(req, timeout=self._ollama_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         wall_ms = (time.monotonic() - t0) * 1000.0
         return {
             "ok": True,
-            "text": data.get("response", ""),
+            "text": (data.get("response") or "").strip(),
+            "provider": "ollama",
+            "model": self._local_model,
             "prompt_tokens": int(data.get("prompt_eval_count", 0)),
             "response_tokens": int(data.get("eval_count", 0)),
-            "gen_ms": int(data.get("eval_duration", 0) / 1e6),
             "wall_ms": int(wall_ms),
         }
 
@@ -98,8 +197,8 @@ class LLMServiceNode(Node):
         self._pub.publish(msg)
         if payload.get("ok"):
             self.get_logger().info(
-                f"-> {payload['response_tokens']} tok in "
-                f"{payload['gen_ms']} ms ({payload['wall_ms']} ms wall)"
+                f"-> [{payload['provider']}] {payload['response_tokens']} tok "
+                f"in {payload['wall_ms']} ms"
             )
 
     def _publish_error(self, message: str) -> None:
