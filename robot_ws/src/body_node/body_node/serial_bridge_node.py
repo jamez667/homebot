@@ -1,16 +1,18 @@
-"""Serial bridge between ROS topics and the head's Pi Pico.
+"""Serial bridge between ROS topics and the body's Pi Pico.
 
-Owns /dev/ttyACM0 exclusively. Subscribes to /head/request (std_msgs/String,
+Owns /dev/ttyACM0 exclusively. Subscribes to /body/request (std_msgs/String,
 JSON-encoded) and forwards each line to the Pico over USB CDC. A reader
-thread tails the Pico's stdout and republishes each line on /head/response.
+thread tails the Pico's stdout and republishes each line on /body/response.
 
-Wire protocol matches the Pico firmware (head/pico/main.py):
-    request:  {"cmd":"ping"} or {"cmd":"pan_tilt", "pan": d, "tilt": d, "speed": s} ...
-    response: {"ok": true, ...} or {"ok": false, "error": "..."}
+Wire protocol matches the Pico firmware (body/pico/main.py):
+    request:  {"cmd":"ping"} | {"cmd":"grab","angle":N} | {"cmd":"calibrate_current"}
+    reply:    {"ok": true, ...} | {"ok": false, "error": "..."}
+    event:    {"event":"bumper", "id":N, "state":"pressed"|"released"}
+              {"event":"current", "amps":N}    streamed at ~10 Hz
 
-This node is deliberately thin — no protocol awareness beyond
-JSON-line passthrough. Higher-level logic (clamping, MCP tools, behavior
-node) sits on top.
+Thin passthrough. Higher-level consumers (MCP tools, behavior node)
+parse JSON to pull out the relevant fields. Replies and asynchronous
+events share the same /body/response topic.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ except ImportError as e:  # pragma: no cover
 
 class SerialBridgeNode(Node):
     def __init__(self) -> None:
-        super().__init__("head_serial_bridge")
+        super().__init__("body_serial_bridge")
 
         self.declare_parameter("port", "/dev/ttyACM0")
         # USB CDC ignores baud, but pyserial requires a value.
@@ -47,23 +49,22 @@ class SerialBridgeNode(Node):
         self._write_lock = threading.Lock()
         self._stop = threading.Event()
 
-        self._pub = self.create_publisher(String, "/head/response", 10)
+        self._pub = self.create_publisher(String, "/body/response", 10)
         self._sub = self.create_subscription(
-            String, "/head/request", self._on_request, 10
+            String, "/body/request", self._on_request, 10
         )
 
         self._reader = threading.Thread(
-            target=self._read_loop, name="head-serial-reader", daemon=True
+            target=self._read_loop, name="body-serial-reader", daemon=True
         )
         self._reader.start()
 
-        self.get_logger().info(f"head_serial_bridge ready on {port}")
+        self.get_logger().info(f"body_serial_bridge ready on {port}")
 
     def _on_request(self, msg: String) -> None:
         line = msg.data.strip()
         if not line:
             return
-        # Forward verbatim. The Pico expects one JSON object per line.
         with self._write_lock:
             try:
                 self._ser.write((line + "\n").encode("utf-8"))

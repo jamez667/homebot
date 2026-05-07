@@ -181,6 +181,18 @@ _ROUTER_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "grab",
+            "description": "Set the toy-grabber servo angle (0..180 deg). Use for 'grab', 'pick up', 'release', 'open/close the gripper'.",
+            "parameters": {
+                "type": "object",
+                "properties": {"angle_deg": {"type": "number"}},
+                "required": ["angle_deg"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "escalate",
             "description": "Forward this query to a more capable cloud model. Use when you don't have a confident answer.",
             "parameters": {
@@ -227,6 +239,17 @@ class HomebotBridge(Node):
         self._head_response: dict | None = None
         self.create_subscription(String, "/head/response", self._on_head_response, 10)
 
+        self._body_req = self.create_publisher(String, "/body/request", 10)
+        self._body_lock = threading.Lock()
+        self._body_event = threading.Event()
+        self._body_response: dict | None = None
+        # Streaming sensor state, updated on every "event"-shaped message.
+        self._body_state: dict = {
+            "bumpers": [False, False, False, False],
+            "current_amps": None,
+        }
+        self.create_subscription(String, "/body/response", self._on_body_response, 10)
+
         # Chat router state. History is shared across all chat() callers in
         # this process; for a single-user robot that's the right default.
         self._chat_history: list[tuple[str, str]] = []
@@ -260,6 +283,31 @@ class HomebotBridge(Node):
             # Treat as a benign ignore — only set the event for real replies.
             return
         self._head_event.set()
+
+    def _on_body_response(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(payload, dict):
+            return
+        # Streaming sensor events update the cached state but do NOT wake a
+        # waiting tool. Reply objects (have an "ok" field) set the event so
+        # round-trip tools can return.
+        if "event" in payload:
+            ev = payload.get("event")
+            if ev == "bumper":
+                idx = int(payload.get("id", 0)) - 1
+                if 0 <= idx < len(self._body_state["bumpers"]):
+                    self._body_state["bumpers"][idx] = (
+                        payload.get("state") == "pressed"
+                    )
+            elif ev == "current":
+                self._body_state["current_amps"] = payload.get("amps")
+            return
+        if "ok" in payload:
+            self._body_response = payload
+            self._body_event.set()
 
     # --- tool implementations -----------------------------------------
 
@@ -301,6 +349,28 @@ class HomebotBridge(Node):
             if not self._tts_event.wait(timeout=timeout_s):
                 return {"ok": False, "error": f"TTS timed out after {timeout_s}s"}
             return self._tts_response or {"ok": False, "error": "empty TTS response"}
+
+    def grab(self, angle_deg: float, timeout_s: float = 3.0) -> dict:
+        angle = max(0.0, min(180.0, float(angle_deg)))
+        with self._body_lock:
+            self._body_event.clear()
+            self._body_response = None
+            payload = {"cmd": "grab", "angle": angle}
+            msg = String()
+            msg.data = json.dumps(payload)
+            self._body_req.publish(msg)
+            if not self._body_event.wait(timeout=timeout_s):
+                return {"ok": False, "error": f"body bridge timed out after {timeout_s}s"}
+            return self._body_response or {"ok": False, "error": "empty body response"}
+
+    def body_state(self) -> dict:
+        # Snapshot the cached sensor state. No round-trip — events stream
+        # in continuously from the Pico and we always have the latest.
+        return {
+            "ok": True,
+            "bumpers": list(self._body_state["bumpers"]),
+            "current_amps": self._body_state["current_amps"],
+        }
 
     def head_pan_tilt(
         self,
@@ -517,6 +587,8 @@ class HomebotBridge(Node):
             )
         if tool == "head_center":
             return self.head_pan_tilt(0.0, 0.0)
+        if tool == "grab":
+            return self.grab(args.get("angle_deg", 90.0))
         return {"ok": False, "error": f"unknown tool {tool!r}"}
 
 
@@ -624,6 +696,21 @@ def drive(
     ≤5 s duration). Publishes a stop twist when the duration elapses.
     """
     return _require_bridge().drive(linear_x, angular_z, duration_s)
+
+
+@mcp.tool()
+def grab(angle_deg: float = 90.0) -> dict[str, Any]:
+    """Set the toy-grabber servo angle. 0 = fully open, 180 = fully closed
+    (mechanical mapping depends on how the servo horn is mounted)."""
+    return _require_bridge().grab(angle_deg)
+
+
+@mcp.tool()
+def body_state() -> dict[str, Any]:
+    """Latest cached sensor readings from the body Pico: bumper switches and
+    motor-current draw. Updated continuously from streamed events; no
+    round-trip latency."""
+    return _require_bridge().body_state()
 
 
 @mcp.tool()

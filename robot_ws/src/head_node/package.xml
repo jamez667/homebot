@@ -3,7 +3,7 @@
 <package format="3">
   <name>head_node</name>
   <version>0.0.1</version>
-  <description>Serial bridge between ROS topics and the head's Pi Pico (STS3215 pan/tilt servos).</description>
+  <description>Drive the head's STS3215 pan/tilt servos via a Waveshare USB-to-bus adapter.</description>
   <maintainer email="mail@jcnash.com">James Coles-Nash</maintainer>
   <license>Proprietary</license>
 

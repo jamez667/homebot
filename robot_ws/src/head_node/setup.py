@@ -14,13 +14,13 @@ setup(
     zip_safe=True,
     maintainer="James Coles-Nash",
     maintainer_email="mail@jcnash.com",
-    description="Serial bridge to the head's Pi Pico (STS3215 pan/tilt).",
+    description="Drive the head's STS3215 servos via a USB-to-bus adapter (Waveshare).",
     license="Proprietary",
     tests_require=["pytest"],
     python_requires=">=3.10",
     entry_points={
         "console_scripts": [
-            f"serial_bridge_node = {package_name}.serial_bridge_node:main",
+            f"servo_node = {package_name}.servo_node:main",
         ],
     },
 )
