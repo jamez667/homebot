@@ -41,15 +41,20 @@ class LLMServiceNode(Node):
     def __init__(self) -> None:
         super().__init__("llm_service_node")
 
-        self.declare_parameter("local_model", "qwen2.5:1.5b")
+        self.declare_parameter("local_model", "qwen2.5:3b")
         self.declare_parameter("ollama_url", "http://127.0.0.1:11434")
         self.declare_parameter("ollama_timeout_s", 120.0)
+        # -1 = keep loaded forever; "5m" / "1h" also accepted by Ollama.
+        # We default to forever for the local model so the chat router has
+        # zero cold-start latency.
+        self.declare_parameter("local_keep_alive", -1)
         self.declare_parameter("cloud_model", "gemini-2.5-flash")
         self.declare_parameter("cloud_timeout_s", 30.0)
 
         self._local_model: str = self.get_parameter("local_model").value
         self._ollama_url: str = self.get_parameter("ollama_url").value
         self._ollama_timeout: float = self.get_parameter("ollama_timeout_s").value
+        self._local_keep_alive = self.get_parameter("local_keep_alive").value
         self._cloud_model: str = self.get_parameter("cloud_model").value
         self._cloud_timeout: float = self.get_parameter("cloud_timeout_s").value
 
@@ -102,8 +107,14 @@ class LLMServiceNode(Node):
                 f"provider must be one of 'auto', 'online', 'local'; got {provider!r}"
             )
             return
+        # Optional structured-output hint: "json" forces JSON-only response.
+        # Both Gemini (response_mime_type) and Ollama (format=json) honor this.
+        fmt = req.get("format")
+        if fmt is not None and fmt != "json":
+            self._publish_error(f"format must be 'json' or omitted; got {fmt!r}")
+            return
 
-        self.get_logger().info(f"generate ({provider}): {prompt!r}")
+        self.get_logger().info(f"generate ({provider}, fmt={fmt}): {prompt!r}")
 
         order = self._provider_order(provider)
         last_error: str | None = None
@@ -112,9 +123,9 @@ class LLMServiceNode(Node):
                 if backend == "online":
                     if not self._gemini_client:
                         raise RuntimeError("Gemini not configured (GEMINI_API_KEY unset)")
-                    result = self._gemini(prompt, system)
+                    result = self._gemini(prompt, system, fmt)
                 else:
-                    result = self._ollama(prompt, system)
+                    result = self._ollama(prompt, system, fmt)
                 self._publish(result)
                 return
             except Exception as e:
@@ -133,12 +144,14 @@ class LLMServiceNode(Node):
         # auto: prefer online when configured, else go straight to local
         return ["online", "local"] if self._gemini_client else ["local"]
 
-    def _gemini(self, prompt: str, system: str | None) -> dict:
+    def _gemini(self, prompt: str, system: str | None, fmt: str | None = None) -> dict:
         from google.genai import types  # local import keeps non-online path light
 
         config_kwargs: dict = {}
         if system:
             config_kwargs["system_instruction"] = system
+        if fmt == "json":
+            config_kwargs["response_mime_type"] = "application/json"
         config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
 
         t0 = time.monotonic()
@@ -163,14 +176,17 @@ class LLMServiceNode(Node):
             "wall_ms": int(wall_ms),
         }
 
-    def _ollama(self, prompt: str, system: str | None) -> dict:
+    def _ollama(self, prompt: str, system: str | None, fmt: str | None = None) -> dict:
         payload: dict = {
             "model": self._local_model,
             "prompt": prompt,
             "stream": False,
+            "keep_alive": self._local_keep_alive,
         }
         if system:
             payload["system"] = system
+        if fmt == "json":
+            payload["format"] = "json"
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self._ollama_url}/api/generate",

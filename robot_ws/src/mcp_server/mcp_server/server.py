@@ -28,6 +28,7 @@ import os
 import socket
 import threading
 import time
+import urllib.request
 from typing import Any
 
 import rclpy
@@ -51,6 +52,125 @@ _MAX_LINEAR = 0.5
 _MAX_ANGULAR = 1.5
 _MAX_DURATION = 5.0
 
+# How many turns of conversation history we keep for the chat router.
+_CHAT_HISTORY_TURNS = 6  # 3 user + 3 assistant pairs
+
+_ROUTER_SYSTEM_PROMPT = """\
+You are the brain of a small personal indoor robot. You speak with a
+single user.
+
+For commands that map to one of your tools, call that tool.
+For greetings, simple chitchat, basic math, or things you are confident
+about, just reply with text — no tool call.
+If the question needs more depth or knowledge than you have, call the
+`escalate` tool; a more capable cloud model will answer.
+
+Be concise.
+"""
+
+# Tool definitions in Ollama / OpenAI function-calling format. Qwen 2.5
+# is tuned for this schema, so the model places args correctly without
+# relying on JSON-schema-in-prompt instructions.
+_ROUTER_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "eye_state",
+            "description": "Set the eye expression / mood. Use for emotional words like 'happy', 'confused', 'asleep', 'listening', 'thinking', 'speaking', 'error'. Do NOT use for direction-of-gaze — that's eye_look.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": sorted(_VALID_EYE_STATES),
+                    },
+                },
+                "required": ["state"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "eye_look",
+            "description": "Aim the robot's eyes at a horizontal angle in degrees. -180..180; 0=forward, +right, -left.",
+            "parameters": {
+                "type": "object",
+                "properties": {"angle_deg": {"type": "number"}},
+                "required": ["angle_deg"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "eye_blink",
+            "description": "Trigger one deliberate eye blink.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "eye_color",
+            "description": "Set the iris color. hex_color is a string like '#3A7AFF'.",
+            "parameters": {
+                "type": "object",
+                "properties": {"hex_color": {"type": "string"}},
+                "required": ["hex_color"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "say",
+            "description": "Make the robot speak text aloud via TTS.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "drive",
+            "description": "Drive the robot for duration_s seconds at the given linear (m/s) and angular (rad/s) velocity. Use only for explicit movement commands.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "linear_x": {"type": "number"},
+                    "angular_z": {"type": "number"},
+                    "duration_s": {"type": "number"},
+                },
+                "required": ["linear_x", "angular_z", "duration_s"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "escalate",
+            "description": "Forward this query to a more capable cloud model. Use when you don't have a confident answer.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rephrased": {
+                        "type": "string",
+                        "description": "A clear, self-contained version of the user's question for the cloud model.",
+                    },
+                },
+                "required": ["rephrased"],
+            },
+        },
+    },
+]
+
+_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+_CHAT_MODEL = os.environ.get("HOMEBOT_CHAT_MODEL", "qwen2.5:3b")
+
 
 class HomebotBridge(Node):
     """rclpy bridge: publishers/subscribers backing the MCP tools."""
@@ -71,6 +191,11 @@ class HomebotBridge(Node):
         self._tts_event = threading.Event()
         self._tts_response: dict | None = None
         self.create_subscription(String, "/tts/response", self._on_tts_response, 10)
+
+        # Chat router state. History is shared across all chat() callers in
+        # this process; for a single-user robot that's the right default.
+        self._chat_history: list[tuple[str, str]] = []
+        self._chat_lock = threading.Lock()
 
         self.get_logger().info(
             f"mcp_homebot_bridge ready (eyes -> {_EYE_HOST}:{_EYE_PORT})"
@@ -94,13 +219,22 @@ class HomebotBridge(Node):
 
     # --- tool implementations -----------------------------------------
 
-    def ask(self, prompt: str, system: str | None, provider: str, timeout_s: float) -> dict:
+    def ask(
+        self,
+        prompt: str,
+        system: str | None,
+        provider: str,
+        timeout_s: float,
+        fmt: str | None = None,
+    ) -> dict:
         with self._llm_lock:
             self._llm_event.clear()
             self._llm_response = None
             payload: dict = {"prompt": prompt, "provider": provider}
             if system:
                 payload["system"] = system
+            if fmt:
+                payload["format"] = fmt
             msg = String()
             msg.data = json.dumps(payload)
             self._llm_req.publish(msg)
@@ -148,6 +282,169 @@ class HomebotBridge(Node):
                 "duration_max": _MAX_DURATION,
             },
         }
+
+    # --- chat router ---------------------------------------------------
+
+    def chat(self, message: str) -> dict:
+        # Stateless for now: passing the prior assistant turns back to a 3B
+        # (especially synthetic "[ran tool(...)]" history strings) confuses
+        # the model into echoing them as plain text instead of making fresh
+        # tool calls. Reintroduce history when we encode it as proper
+        # tool_calls / tool-role messages.
+        messages: list[dict] = [
+            {"role": "system", "content": _ROUTER_SYSTEM_PROMPT},
+            {"role": "user", "content": message},
+        ]
+
+        body = json.dumps(
+            {
+                "model": _CHAT_MODEL,
+                "messages": messages,
+                "tools": _ROUTER_TOOLS,
+                "stream": False,
+                "keep_alive": -1,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{_OLLAMA_URL}/api/chat",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            return {"ok": False, "error": f"local chat call failed: {e}"}
+
+        msg = data.get("message", {}) or {}
+        tool_calls = msg.get("tool_calls") or []
+
+        if tool_calls:
+            call = tool_calls[0].get("function", {}) or {}
+            name = call.get("name", "")
+            args = call.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            if not isinstance(args, dict):
+                args = {}
+
+            if name == "escalate":
+                rephrased = args.get("rephrased") or message
+                cloud = self.ask(rephrased, None, "online", 60.0)
+                if cloud.get("ok"):
+                    text = cloud.get("text", "")
+                    self._record_turn(message, text)
+                    return {
+                        "ok": True,
+                        "action": "escalate",
+                        "text": text,
+                        "provider": cloud.get("provider", "gemini"),
+                        "model": cloud.get("model"),
+                    }
+                # Cloud unreachable. Re-ask the local model without tools so
+                # it has to produce a plain-text answer.
+                fallback = self.ask(message, None, "local", 30.0)
+                text = fallback.get("text", "")
+                self._record_turn(message, text)
+                return {
+                    "ok": True,
+                    "action": "escalate_local_fallback",
+                    "text": text,
+                    "provider": "local",
+                    "cloud_error": cloud.get("error"),
+                }
+
+            tool_result = self._dispatch_tool(name, args)
+            self._record_turn(
+                message, f"[ran {name}({args}) -> ok={tool_result.get('ok')}]"
+            )
+            return {
+                "ok": True,
+                "action": "tool",
+                "tool": name,
+                "args": args,
+                "result": tool_result,
+                "provider": "local",
+            }
+
+        # No tool call -> plain answer. But if the local model's answer
+        # looks like a hedge ("Escalate", "I don't know", very short for a
+        # substantive question), promote it to an escalation when cloud is
+        # available. The 3B sometimes writes "Escalate" as text instead of
+        # actually calling the escalate tool.
+        content = (msg.get("content") or "").strip()
+        if self._looks_like_escalation_request(content, message):
+            cloud = self.ask(message, None, "online", 60.0)
+            if cloud.get("ok"):
+                text = cloud.get("text", "")
+                self._record_turn(message, text)
+                return {
+                    "ok": True,
+                    "action": "escalate",
+                    "text": text,
+                    "provider": cloud.get("provider", "gemini"),
+                    "model": cloud.get("model"),
+                    "trigger": "content_cue",
+                }
+            # Cloud unreachable - fall through and return the local content.
+        self._record_turn(message, content)
+        return {"ok": True, "action": "answer", "text": content, "provider": "local"}
+
+    @staticmethod
+    def _looks_like_escalation_request(content: str, original_message: str) -> bool:
+        # The 3B sometimes writes literal "Escalate" / "Pass to a smarter
+        # model" instead of calling the tool. Catch those, plus very short
+        # uncertain replies to substantive questions.
+        c = content.lower().strip().strip(".!")
+        if c in {"escalate", "pass", "forward", "i don't know", "i'm not sure"}:
+            return True
+        if len(content) < 4 and len(original_message) > 40:
+            return True
+        return False
+
+    def _record_turn(self, user_msg: str, assistant_msg: str) -> None:
+        with self._chat_lock:
+            self._chat_history.append(("user", user_msg))
+            self._chat_history.append(("assistant", assistant_msg))
+            cap = _CHAT_HISTORY_TURNS * 2
+            if len(self._chat_history) > cap:
+                self._chat_history = self._chat_history[-cap:]
+
+    def _dispatch_tool(self, tool: str, args: dict) -> dict:
+        if tool == "eye_state":
+            state = str(args.get("state", ""))
+            if state not in _VALID_EYE_STATES:
+                return {"ok": False, "error": f"invalid state {state!r}"}
+            return _send_eye_command({"cmd": "state", "value": state})
+        if tool == "eye_look":
+            try:
+                angle = float(args.get("angle_deg", 0.0))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "angle_deg must be a number"}
+            angle = max(-180.0, min(180.0, angle))
+            return _send_eye_command({"cmd": "look", "angle": angle})
+        if tool == "eye_blink":
+            return _send_eye_command({"cmd": "blink"})
+        if tool == "eye_color":
+            h = str(args.get("hex_color", "")).lstrip("#")
+            if len(h) != 6 or not all(c in "0123456789abcdefABCDEF" for c in h):
+                return {"ok": False, "error": f"invalid hex color {args.get('hex_color')!r}"}
+            return _send_eye_command({"cmd": "color", "hex": "#" + h.upper()})
+        if tool == "say":
+            text = str(args.get("text", ""))
+            if not text.strip():
+                return {"ok": False, "error": "say(text) requires non-empty text"}
+            return self.say(text, args.get("voice"), args.get("speed"), 30.0)
+        if tool == "drive":
+            return self.drive(
+                args.get("linear_x", 0.0),
+                args.get("angular_z", 0.0),
+                args.get("duration_s", 1.0),
+            )
+        return {"ok": False, "error": f"unknown tool {tool!r}"}
 
 
 def _send_eye_command(cmd: dict) -> dict:
@@ -254,6 +551,24 @@ def drive(
     ≤5 s duration). Publishes a stop twist when the duration elapses.
     """
     return _require_bridge().drive(linear_x, angular_z, duration_s)
+
+
+@mcp.tool()
+def chat(message: str) -> dict[str, Any]:
+    """Send a natural-language message to the robot.
+
+    Routed through a small always-loaded local model (qwen2.5:3b). The local
+    model decides whether to dispatch a robot tool, answer directly, or
+    escalate to Gemini for harder questions. If the cloud is unreachable
+    or not configured, the local model handles the answer too.
+
+    Returns one of:
+      {"action": "tool",   "tool": "...", "args": {...}, "result": {...}}
+      {"action": "answer", "text": "..."}
+      {"action": "escalate", "text": "...", "provider": "gemini"|...}
+      {"action": "escalate_local_fallback", "text": "...", "cloud_error": ...}
+    """
+    return _require_bridge().chat(message)
 
 
 @mcp.tool()

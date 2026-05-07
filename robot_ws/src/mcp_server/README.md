@@ -9,14 +9,56 @@ Hosts a streamable-HTTP MCP server on `0.0.0.0:8765`. Tools:
 
 | Tool         | Purpose                                                                                    |
 |--------------|--------------------------------------------------------------------------------------------|
+| `chat`       | Natural-language entry point. Routes through always-loaded local 3B; tools dispatched directly, hard questions escalated to Gemini |
 | `eye_state`  | Set eye animation state (idle/listening/thinking/speaking/happy/confused/asleep/error)     |
 | `eye_look`   | Aim eyes at angle (-180..180 deg)                                                          |
 | `eye_blink`  | Trigger one blink                                                                          |
 | `eye_color`  | Set iris color (#RRGGBB)                                                                   |
-| `ask`        | LLM (Gemini online / Ollama local with auto-fallback)                                      |
+| `ask`        | Direct LLM call, no routing (Gemini online / Ollama local with auto-fallback)              |
 | `say`        | TTS via Kokoro; returns WAV path                                                           |
 | `drive`      | Publish `/cmd_vel` for a duration, then stop. Clamped to ±0.5 m/s, ±1.5 rad/s, ≤5 s        |
 | `health`     | Subsystem reachability snapshot                                                            |
+
+## chat() architecture (the cascade)
+
+`chat(message)` is the natural-language entry point. It bypasses the
+LLM service and calls Ollama's `/api/chat` directly with native
+tool-calling so the local model places arguments correctly.
+
+```
+user message
+   ↓
+local Qwen 2.5 3B (always loaded, keep_alive=-1)
+ │ Ollama tool-calling API. The model picks one of:
+ │
+ ├── tool_call: eye_state / eye_look / eye_blink / eye_color / say / drive
+ │      → dispatched server-side, result returned
+ │
+ ├── tool_call: escalate(rephrased)
+ │      → forward to Gemini via /llm/request (provider=online)
+ │      → on cloud failure, re-ask local without tools as fallback
+ │
+ └── plain content
+        → returned as the answer
+        → if content looks like an unhandled escalation cue
+          ("Escalate", "I don't know", very short on a long question)
+          we promote to a Gemini call; otherwise it's the final answer
+```
+
+Stateless for v0 — no conversation history is fed back to the model.
+Including past `[ran tool(...)]` summaries confused the 3B into echoing
+the format as plain text. Will reintroduce as proper `tool_calls`/`tool`-
+role messages later.
+
+### Known small-model quirks
+
+- The local 3B sometimes uses `say(text)` instead of just answering, so
+  simple math gets spoken aloud. Functional, occasionally surprising.
+- `escalate` is an explicit tool the model picks; sometimes the model
+  has enough confidence to answer instead. Hard questions still
+  *usually* hit Gemini, but not 100%.
+- Tool descriptions matter. `eye_state` is currently nudged to win on
+  emotional words and lose to `eye_look` on direction-of-gaze.
 
 Eye commands go directly via UDP to `homeeyes.local:5005` (matches the
 eye renderer's wire protocol). LLM/TTS round-trip over the existing
@@ -67,10 +109,18 @@ Replace the IP with the Jetson's address on your wifi
 
 ## Memory
 
-The server itself is light — ~80 MB. Memory cost lives in the LLM/TTS
-service nodes it talks to. With Gemini for online LLM, the only large
-local model loaded is Kokoro (~530 MB) plus optionally Whisper for STT
-(~225 MB). Free RAM in steady state: ~4–5 GB on this Jetson.
+The server itself is light — ~80 MB. With the cascade `chat` flow, the
+voice-side residents are:
+
+| Component                            | RSS    |
+|--------------------------------------|-------:|
+| qwen2.5:3b (always loaded, local)    | 2.4 GB |
+| Kokoro (TTS)                          | 0.5 GB |
+| Whisper base.en int8 (STT)            | 0.2 GB |
+| MCP server                            | 0.1 GB |
+| baseline (system + this session)      | 2.0 GB |
+
+Total used ~5.2 GB of 7.4 GB → ~2.2 GB free for a future small VLM.
 
 ## Limits and v0 caveats
 
