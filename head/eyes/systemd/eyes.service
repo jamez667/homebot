@@ -1,0 +1,24 @@
+[Unit]
+Description=homebot eyes renderer
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=jcnash
+Group=jcnash
+SupplementaryGroups=spi gpio
+WorkingDirectory=/home/jcnash/homebot/head/eyes
+ExecStart=/home/jcnash/homebot/head/eyes/.venv/bin/python -m eyes
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+# pygame's SDL2 binding hijacks SIGTERM at import time, so SIGTERM is
+# unreliable for stopping the renderer cleanly. We accept SIGKILL via
+# the timeout fallback. The renderer holds no critical state.
+TimeoutStopSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
