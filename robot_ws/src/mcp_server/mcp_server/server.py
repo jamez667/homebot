@@ -52,6 +52,11 @@ _MAX_LINEAR = 0.5
 _MAX_ANGULAR = 1.5
 _MAX_DURATION = 5.0
 
+# Head pan/tilt soft limits. The Pico firmware also clamps these; we
+# duplicate here so MCP-side errors are clear instead of silent clamps.
+_HEAD_PAN_LIMIT_DEG = 90.0
+_HEAD_TILT_LIMIT_DEG = 60.0
+
 # How many turns of conversation history we keep for the chat router.
 _CHAT_HISTORY_TURNS = 6  # 3 user + 3 assistant pairs
 
@@ -152,6 +157,30 @@ _ROUTER_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "head_pan_tilt",
+            "description": "Aim the robot's physical head. Use for words like 'look up/down/left/right', 'turn your head', 'face that way'. pan_deg is ±90 (positive = right), tilt_deg is ±60 (positive = up).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pan_deg": {"type": "number"},
+                    "tilt_deg": {"type": "number"},
+                    "speed": {"type": "number", "description": "0..2400, default 1500"},
+                },
+                "required": ["pan_deg", "tilt_deg"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "head_center",
+            "description": "Return the head to its centred (forward-facing) position.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "escalate",
             "description": "Forward this query to a more capable cloud model. Use when you don't have a confident answer.",
             "parameters": {
@@ -192,6 +221,12 @@ class HomebotBridge(Node):
         self._tts_response: dict | None = None
         self.create_subscription(String, "/tts/response", self._on_tts_response, 10)
 
+        self._head_req = self.create_publisher(String, "/head/request", 10)
+        self._head_lock = threading.Lock()
+        self._head_event = threading.Event()
+        self._head_response: dict | None = None
+        self.create_subscription(String, "/head/response", self._on_head_response, 10)
+
         # Chat router state. History is shared across all chat() callers in
         # this process; for a single-user robot that's the right default.
         self._chat_history: list[tuple[str, str]] = []
@@ -216,6 +251,15 @@ class HomebotBridge(Node):
         except json.JSONDecodeError:
             self._tts_response = {"ok": False, "error": "non-JSON TTS response"}
         self._tts_event.set()
+
+    def _on_head_response(self, msg: String) -> None:
+        try:
+            self._head_response = json.loads(msg.data)
+        except json.JSONDecodeError:
+            # Pico can also emit non-JSON during boot ("event: ready" etc.).
+            # Treat as a benign ignore — only set the event for real replies.
+            return
+        self._head_event.set()
 
     # --- tool implementations -----------------------------------------
 
@@ -257,6 +301,27 @@ class HomebotBridge(Node):
             if not self._tts_event.wait(timeout=timeout_s):
                 return {"ok": False, "error": f"TTS timed out after {timeout_s}s"}
             return self._tts_response or {"ok": False, "error": "empty TTS response"}
+
+    def head_pan_tilt(
+        self,
+        pan_deg: float,
+        tilt_deg: float,
+        speed: int = 1500,
+        timeout_s: float = 3.0,
+    ) -> dict:
+        pan = max(-_HEAD_PAN_LIMIT_DEG, min(_HEAD_PAN_LIMIT_DEG, float(pan_deg)))
+        tilt = max(-_HEAD_TILT_LIMIT_DEG, min(_HEAD_TILT_LIMIT_DEG, float(tilt_deg)))
+        speed = max(0, min(2400, int(speed)))
+        with self._head_lock:
+            self._head_event.clear()
+            self._head_response = None
+            payload = {"cmd": "pan_tilt", "pan": pan, "tilt": tilt, "speed": speed}
+            msg = String()
+            msg.data = json.dumps(payload)
+            self._head_req.publish(msg)
+            if not self._head_event.wait(timeout=timeout_s):
+                return {"ok": False, "error": f"head bridge timed out after {timeout_s}s"}
+            return self._head_response or {"ok": False, "error": "empty head response"}
 
     def drive(self, linear_x: float, angular_z: float, duration_s: float) -> dict:
         linear_x = max(-_MAX_LINEAR, min(_MAX_LINEAR, float(linear_x)))
@@ -444,6 +509,14 @@ class HomebotBridge(Node):
                 args.get("angular_z", 0.0),
                 args.get("duration_s", 1.0),
             )
+        if tool == "head_pan_tilt":
+            return self.head_pan_tilt(
+                args.get("pan_deg", 0.0),
+                args.get("tilt_deg", 0.0),
+                int(args.get("speed", 1500)),
+            )
+        if tool == "head_center":
+            return self.head_pan_tilt(0.0, 0.0)
         return {"ok": False, "error": f"unknown tool {tool!r}"}
 
 
@@ -551,6 +624,23 @@ def drive(
     ≤5 s duration). Publishes a stop twist when the duration elapses.
     """
     return _require_bridge().drive(linear_x, angular_z, duration_s)
+
+
+@mcp.tool()
+def head_pan_tilt(
+    pan_deg: float = 0.0,
+    tilt_deg: float = 0.0,
+    speed: int = 1500,
+) -> dict[str, Any]:
+    """Aim the robot's physical head. pan_deg ±90 (positive = right), tilt_deg ±60 (positive = up).
+    speed is 0..2400 (1500 default)."""
+    return _require_bridge().head_pan_tilt(pan_deg, tilt_deg, speed)
+
+
+@mcp.tool()
+def head_center() -> dict[str, Any]:
+    """Return the head to the centred (forward) position."""
+    return _require_bridge().head_pan_tilt(0.0, 0.0)
 
 
 @mcp.tool()
