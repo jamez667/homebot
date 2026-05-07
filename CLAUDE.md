@@ -72,7 +72,8 @@ Each package ships a single console_script entry point named `<pkg>_node`, runna
 10. Ollama LLM service node
 11. Kokoro TTS node
 12. Behavior node tying it all together
-13. Later: IMU fusion, bumpers, current monitoring, idle power management
+13. **TODO:** MCP server exposing robot capabilities as tools (`say`, `set_state`, `drive`, `look_around`, ...) so I can issue natural-language commands remotely from Claude Desktop or any MCP client. Wraps the existing voice/eyes/drivetrain ROS topics; runs on the Jetson; reachable over the home wifi.
+14. Later: IMU fusion, bumpers, current monitoring, idle power management
 
 ## Tooling notes for Claude
 - Check `jetson-containers` (https://github.com/dusty-nv/jetson-containers) before building Whisper/Ollama/llama.cpp from source — prebuilt images for JetPack 6 save hours.
