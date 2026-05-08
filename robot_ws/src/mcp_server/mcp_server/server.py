@@ -34,9 +34,17 @@ from typing import Any
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
+from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 
 from mcp.server.fastmcp import FastMCP
+
+# Camera-feed bytes used by look_around. We subscribe to the
+# /image_raw/compressed topic published by usb_cam_node — that's already
+# JPEG bytes, no cv2 / cv_bridge dependency, no re-encode needed.
+
+# Lazy: only constructed if the look_around tool is actually used.
+_GEMINI_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "gemini-2.5-flash")
 
 # Eye command target. The Pi listens for newline-terminated JSON over UDP.
 _EYE_HOST = os.environ.get("HOMEEYES_HOST", "homeeyes.local")
@@ -193,6 +201,22 @@ _ROUTER_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "look_around",
+            "description": "Look at the world through the camera. Use for 'what do you see?', 'describe what's in front of you', 'is there a person/cat/etc.', 'look around'. Optional 'question' narrows the query.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Optional specific question; default is a brief description.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "escalate",
             "description": "Forward this query to a more capable cloud model. Use when you don't have a confident answer.",
             "parameters": {
@@ -255,6 +279,17 @@ class HomebotBridge(Node):
         self._chat_history: list[tuple[str, str]] = []
         self._chat_lock = threading.Lock()
 
+        # Camera feed cache. /image_raw/compressed is JPEG bytes from
+        # usb_cam; we keep the latest frame's bytes + format and pass
+        # straight to Gemini multimodal. No cv2 / cv_bridge / numpy.
+        self._latest_jpeg: bytes | None = None
+        self._latest_format: str = "jpeg"
+        self._frame_lock = threading.Lock()
+        self._gemini_vision = None
+        self.create_subscription(
+            CompressedImage, "/image_raw/compressed", self._on_compressed, 1
+        )
+
         self.get_logger().info(
             f"mcp_homebot_bridge ready (eyes -> {_EYE_HOST}:{_EYE_PORT})"
         )
@@ -283,6 +318,18 @@ class HomebotBridge(Node):
             # Treat as a benign ignore — only set the event for real replies.
             return
         self._head_event.set()
+
+    def _on_compressed(self, msg: CompressedImage) -> None:
+        # msg.format is e.g. "jpeg" or "rgb8; jpeg compressed bgr8" depending
+        # on publisher; we just need the wire bytes plus a mime type.
+        fmt = (msg.format or "jpeg").lower()
+        if "png" in fmt:
+            mime_format = "png"
+        else:
+            mime_format = "jpeg"
+        with self._frame_lock:
+            self._latest_jpeg = bytes(msg.data)
+            self._latest_format = mime_format
 
     def _on_body_response(self, msg: String) -> None:
         try:
@@ -349,6 +396,57 @@ class HomebotBridge(Node):
             if not self._tts_event.wait(timeout=timeout_s):
                 return {"ok": False, "error": f"TTS timed out after {timeout_s}s"}
             return self._tts_response or {"ok": False, "error": "empty TTS response"}
+
+    def look_around(self, question: str | None = None) -> dict:
+        with self._frame_lock:
+            jpeg = self._latest_jpeg
+            mime_format = self._latest_format
+        if jpeg is None:
+            return {
+                "ok": False,
+                "error": "no camera frame yet (/image_raw/compressed not publishing?)",
+            }
+
+        if self._gemini_vision is None:
+            api_key = os.environ.get("GEMINI_API_KEY")
+            if not api_key:
+                return {"ok": False, "error": "GEMINI_API_KEY not set; vision needs cloud"}
+            try:
+                from google import genai
+
+                self._gemini_vision = genai.Client(api_key=api_key)
+            except Exception as e:
+                return {"ok": False, "error": f"Gemini client init failed: {e}"}
+
+        try:
+            from google.genai import types
+
+            prompt = (
+                question
+                or "Describe what you see in this camera frame. Be concise — at most two sentences."
+            )
+            t0 = time.monotonic()
+            resp = self._gemini_vision.models.generate_content(
+                model=_GEMINI_VISION_MODEL,
+                contents=[
+                    types.Part.from_bytes(
+                        data=jpeg, mime_type=f"image/{mime_format}"
+                    ),
+                    prompt,
+                ],
+            )
+            wall_ms = int((time.monotonic() - t0) * 1000)
+        except Exception as e:
+            return {"ok": False, "error": f"Gemini vision call failed: {e}"}
+
+        return {
+            "ok": True,
+            "text": (resp.text or "").strip(),
+            "model": _GEMINI_VISION_MODEL,
+            "image_bytes": len(jpeg),
+            "image_format": mime_format,
+            "wall_ms": wall_ms,
+        }
 
     def grab(self, angle_deg: float, timeout_s: float = 3.0) -> dict:
         angle = max(0.0, min(180.0, float(angle_deg)))
@@ -589,6 +687,8 @@ class HomebotBridge(Node):
             return self.head_pan_tilt(0.0, 0.0)
         if tool == "grab":
             return self.grab(args.get("angle_deg", 90.0))
+        if tool == "look_around":
+            return self.look_around(args.get("question"))
         return {"ok": False, "error": f"unknown tool {tool!r}"}
 
 
@@ -696,6 +796,16 @@ def drive(
     ≤5 s duration). Publishes a stop twist when the duration elapses.
     """
     return _require_bridge().drive(linear_x, angular_z, duration_s)
+
+
+@mcp.tool()
+def look_around(question: str | None = None) -> dict[str, Any]:
+    """Capture the latest camera frame and ask Gemini multimodal about it.
+
+    Default prompt is 'describe what you see, briefly'. Pass a custom
+    question string to ask something specific (e.g. 'is there a cat?').
+    Requires GEMINI_API_KEY and a publishing /image_raw."""
+    return _require_bridge().look_around(question)
 
 
 @mcp.tool()
