@@ -1,0 +1,29 @@
+# homebot stable device names. Install with:
+#   sudo cp 99-homebot.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+#
+# Notes:
+# - The lidar's symlink (/dev/rplidar) is set up by perception/udev/99-rplidar.rules.
+#   That rule matches by VID:PID only (10c4:ea60). The Waveshare bus servo
+#   adapter (when it arrives) is the same chip family — to avoid the two
+#   devices fighting over /dev/rplidar, tighten 99-rplidar.rules with the
+#   lidar's serial number once both are plugged in:
+#     udevadm info -n /dev/<rplidar-tty> | grep -i ID_SERIAL_SHORT
+#   Then add ATTRS{serial}=="<that_serial>" to the rplidar rule.
+
+# Pi Pico (RP2040) running MicroPython — body MCU.
+# VID:PID 2e8a:0005 is unambiguous.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="0005", \
+    MODE:="0666", GROUP:="dialout", SYMLINK+="homebot_pico"
+
+# Waveshare bus servo adapter (CP210x, head pan/tilt).
+# Same chip family as the RPLIDAR C1 — distinguish by serial number.
+# When you have the adapter in hand:
+#   1. Plug it in.
+#   2. udevadm info -n /dev/ttyUSB1 | grep -i ID_SERIAL_SHORT
+#   3. Replace the placeholder below with the serial from step 2.
+#   4. sudo udevadm control --reload && sudo udevadm trigger
+#
+# SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", \
+#     ATTRS{serial}=="REPLACE_WITH_WAVESHARE_SERIAL", \
+#     MODE:="0666", GROUP:="dialout", SYMLINK+="homebot_head_bus"

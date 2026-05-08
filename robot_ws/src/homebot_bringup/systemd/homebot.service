@@ -1,0 +1,32 @@
+[Unit]
+Description=homebot full stack (lidar, camera, voice, audio_output, mcp)
+After=network-online.target alsa-restore.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jcnash
+Group=jcnash
+
+# GEMINI_API_KEY (and any other future secrets) come from the env file.
+EnvironmentFile=/home/jcnash/.config/homebot/env
+
+# rclpy + everything else expects the workspace to be sourced. The
+# inline bash sources both the system ROS install and the workspace
+# overlay before exec'ing the launch.
+WorkingDirectory=/home/jcnash/Projects/Personal/homebot/robot_ws
+ExecStart=/bin/bash -c '. /opt/ros/humble/setup.bash && . install/setup.bash && exec ros2 launch homebot_bringup homebot.launch.py'
+
+# pygame (TTS service via Kokoro / SDL2) hijacks SIGTERM at import-time;
+# systemd will SIGKILL after the timeout. Keep TimeoutStopSec short.
+KillMode=mixed
+TimeoutStopSec=5
+
+Restart=on-failure
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
