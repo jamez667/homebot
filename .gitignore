@@ -38,3 +38,6 @@ maps/
 bags/
 *.bag
 *.db3
+
+# Third-party ROS sources cloned via external.repos (vcstool)
+robot_ws/src/sllidar_ros2/

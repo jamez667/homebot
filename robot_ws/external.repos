@@ -1,0 +1,18 @@
+# vcstool repos file for third-party ROS sources we depend on.
+#
+# Use:
+#     cd robot_ws
+#     vcs import src < external.repos
+#     colcon build --symlink-install
+#
+# These are not committed inside the homebot repo (see .gitignore) so
+# the source-of-truth stays upstream. To update:
+#     vcs pull src
+
+repositories:
+  sllidar_ros2:
+    type: git
+    url: https://github.com/Slamtec/sllidar_ros2.git
+    version: main   # Slamtec's ROS 2 driver. Apt-shipped rplidar_ros has
+                    # SDK 2.0.0 and can't talk to the C1's health-status
+                    # response; sllidar_ros2 ships SDK 2.1.0 and works.
