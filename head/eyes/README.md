@@ -36,17 +36,20 @@ homebot/head/eyes/
 
 ### Pinout (BCM)
 
-| Signal      | GPIO    | Notes                       |
-|-------------|---------|-----------------------------|
-| MOSI        | GPIO 10 | SPI0 MOSI, shared           |
-| SCLK        | GPIO 11 | SPI0 SCLK, shared           |
-| DC          | GPIO 25 | Shared between both eyes    |
-| RST         | GPIO 27 | Shared between both eyes    |
-| Left eye CS | GPIO  8 | SPI0 CE0 (`/dev/spidev0.0`) |
-| Right eye CS| GPIO  7 | SPI0 CE1 (`/dev/spidev0.1`) |
-| BL          | 3.3 V   | Both backlights, always on  |
-| VCC         | 3.3 V   |                             |
-| GND         | GND     |                             |
+| Signal           | GPIO    | Notes                       |
+|------------------|---------|-----------------------------|
+| MOSI             | GPIO 10 | SPI0 MOSI, shared           |
+| SCLK             | GPIO 11 | SPI0 SCLK, shared           |
+| DC               | GPIO 25 | Shared between both eyes    |
+| RST              | GPIO 27 | Shared between both eyes    |
+| Left eye CS      | GPIO  8 | SPI0 CE0 (`/dev/spidev0.0`) |
+| Right eye CS     | GPIO  7 | SPI0 CE1 (`/dev/spidev0.1`) |
+| Left eye tilt    | GPIO 18 | PWM0, DSPower DS-S007M servo |
+| Right eye tilt   | GPIO 19 | PWM1, DSPower DS-S007M servo |
+| BL               | 3.3 V   | Both backlights, always on  |
+| VCC (LCDs)       | 3.3 V   |                             |
+| Servo V+         | 5 V external rail | NOT Pi Zero's 5 V (brown-out risk) |
+| GND              | GND     | Common with Pi Zero + servo PSU |
 
 Hardware chip-select is asserted by the SPI peripheral on each transfer;
 software does not toggle CE0/CE1.
@@ -127,6 +130,8 @@ newline-terminated. Invalid messages are logged at WARNING and dropped.
 {"cmd": "blink"}                    // single blink, applied at next opportunity
 {"cmd": "pupil", "size": 0.5}       // 0 = pinpoint, 1 = wide; clears when state changes if you don't re-send
 {"cmd": "color", "hex": "#3A7AFF"}  // iris color; ignored by `error` (always red)
+{"cmd": "tilt", "left": 10, "right": 25}  // per-eye downward tilt 0..25 deg
+                                          // (drives DS-S007M servo + LCD pupil offset)
 ```
 
 Quick test from any machine on the network:

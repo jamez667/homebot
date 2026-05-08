@@ -21,6 +21,7 @@ from . import config
 from .display import DualDisplay, rgb888_to_rgb565_be
 from .protocol import VALID_STATES, start_listener
 from .states import AppState, build_renderers
+from .tilt_servos import EyeTiltServos
 
 LOG = logging.getLogger(__name__)
 
@@ -98,6 +99,16 @@ def main(argv: list[str] | None = None) -> int:
         displays = DualDisplay()
         displays.init()
 
+    # Eye-tilt servos. Init is a no-op on hosts without working PWM
+    # (Jetson testing, --headless-frames runs); falls through silently
+    # in EyeTiltServos.__init__.
+    tilt_servos = EyeTiltServos()
+    if tilt_servos.available:
+        LOG.info("eye-tilt servos ready (pins %d, %d)",
+                 config.EYE_LEFT_TILT_PIN, config.EYE_RIGHT_TILT_PIN)
+    else:
+        LOG.info("eye-tilt servos not available on this host (skipping)")
+
     listener_stop = None
     if not args.no_listener:
         _, listener_stop = start_listener(app_state)
@@ -128,6 +139,10 @@ def main(argv: list[str] | None = None) -> int:
             renderer = renderers.get(app_state.state, renderers["idle"])
             renderer.render(left, right, app_state, t, dt)
 
+            # Drive the physical eye-tilt servos from the latest AppState.
+            # No-op if not on a Pi or PWM init failed earlier.
+            tilt_servos.update(app_state.tilt_left_deg, app_state.tilt_right_deg)
+
             if displays is not None:
                 displays.push_left(_surface_to_rgb565_be(left))
                 displays.push_right(_surface_to_rgb565_be(right))
@@ -152,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         pygame.quit()
         if displays is not None:
             displays.close()
+        tilt_servos.detach()
 
     return 0
 

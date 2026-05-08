@@ -137,6 +137,21 @@ _ROUTER_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "eye_tilt",
+            "description": "Tilt the eyes downward for emotional expression (Wall-E style). 0=level, 25=full droop. Down only. Use for sad/curious/sleepy/disappointed feelings. Pass different left/right values for confused/asymmetric expressions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "left_deg": {"type": "number"},
+                    "right_deg": {"type": "number"},
+                },
+                "required": ["left_deg"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "say",
             "description": "Make the robot speak text aloud via TTS.",
             "parameters": {
@@ -666,6 +681,15 @@ class HomebotBridge(Node):
             if len(h) != 6 or not all(c in "0123456789abcdefABCDEF" for c in h):
                 return {"ok": False, "error": f"invalid hex color {args.get('hex_color')!r}"}
             return _send_eye_command({"cmd": "color", "hex": "#" + h.upper()})
+        if tool == "eye_tilt":
+            try:
+                left = float(args.get("left_deg", 0.0))
+                right = float(args.get("right_deg", left))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "eye_tilt args must be numeric"}
+            left = max(0.0, min(25.0, left))
+            right = max(0.0, min(25.0, right))
+            return _send_eye_command({"cmd": "tilt", "left": left, "right": right})
         if tool == "say":
             text = str(args.get("text", ""))
             if not text.strip():
@@ -754,6 +778,34 @@ def eye_color(hex_color: str) -> dict[str, Any]:
     if len(s) != 6 or not all(c in "0123456789abcdefABCDEF" for c in s):
         return {"ok": False, "error": f"invalid hex color {hex_color!r}"}
     return _send_eye_command({"cmd": "color", "hex": "#" + s.upper()})
+
+
+@mcp.tool()
+def eye_tilt(left_deg: float, right_deg: float | None = None) -> dict[str, Any]:
+    """Tilt each eye downward for emotional expression. Wall-E style.
+
+    Range: 0 (level) to 25 (full droop). Down only — nothing above level.
+    `right_deg` defaults to `left_deg` for symmetric droop. Use asymmetric
+    values for confused / quizzical expressions.
+    """
+    try:
+        left = float(left_deg)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"left_deg must be numeric; got {left_deg!r}"}
+    if right_deg is None:
+        right = left
+    else:
+        try:
+            right = float(right_deg)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": f"right_deg must be numeric; got {right_deg!r}"}
+    for label, val in (("left", left), ("right", right)):
+        if not (0.0 <= val <= 25.0):
+            return {
+                "ok": False,
+                "error": f"{label}_deg={val} out of range [0, 25]",
+            }
+    return _send_eye_command({"cmd": "tilt", "left": left, "right": right})
 
 
 @mcp.tool()

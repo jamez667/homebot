@@ -58,6 +58,23 @@ def apply_command(app_state: AppState, cmd: dict[str, Any]) -> None:
         if not isinstance(h, str):
             raise ValueError("color requires a 'hex' string")
         app_state.iris_color = _parse_hex_color(h)
+    elif op == "tilt":
+        from . import config as _cfg
+
+        left = cmd.get("left")
+        if not isinstance(left, (int, float)):
+            raise ValueError(f"tilt requires numeric 'left'; got {left!r}")
+        right = cmd.get("right", left)
+        if not isinstance(right, (int, float)):
+            raise ValueError(f"tilt 'right' must be numeric; got {right!r}")
+        for label, val in (("left", left), ("right", right)):
+            if not (_cfg.EYE_TILT_MIN_DEG <= float(val) <= _cfg.EYE_TILT_MAX_DEG):
+                raise ValueError(
+                    f"tilt {label}={val} outside "
+                    f"[{_cfg.EYE_TILT_MIN_DEG}, {_cfg.EYE_TILT_MAX_DEG}]"
+                )
+        app_state.tilt_left_deg = float(left)
+        app_state.tilt_right_deg = float(right)
     else:
         raise ValueError(f"unknown command: {op!r}")
 

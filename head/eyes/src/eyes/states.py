@@ -34,6 +34,10 @@ class AppState:
     pupil_size: float | None = None  # 0=pinpoint, 1=wide; None = state's default
     iris_color: tuple[int, int, int] = (58, 122, 255)
     pending_blink: bool = False
+    # Per-eye tilt servos. 0 = level, max EYE_TILT_MAX_DEG = full Wall-E droop.
+    # Drive both physical servos AND offset LCD pupil downwards to match.
+    tilt_left_deg: float = 0.0
+    tilt_right_deg: float = 0.0
 
 
 # --- Drawing primitives ----------------------------------------------------
@@ -62,12 +66,23 @@ def _draw_eye(
     eyelid_top: float = 0.0,
     eyelid_bottom: float = 0.0,
     squint: float = 0.0,
+    tilt_deg: float = 0.0,
 ) -> None:
     surf.fill((0, 0, 0))
     pygame.draw.circle(surf, (240, 235, 230), _CENTER, _SCLERA_R)
 
+    # Physical eye-servo droop (0..MAX_DEG) translates to a downward LCD
+    # pupil offset so the on-screen and physical gaze stay synced.
+    if config.EYE_TILT_MAX_DEG > 0:
+        tilt_offset_y = (
+            max(0.0, min(config.EYE_TILT_MAX_DEG, tilt_deg))
+            / config.EYE_TILT_MAX_DEG
+        ) * 0.6
+    else:
+        tilt_offset_y = 0.0
+
     cx = _CENTER[0] + int(gaze[0] * _GAZE_MAX_PX)
-    cy = _CENTER[1] + int(gaze[1] * _GAZE_MAX_PX)
+    cy = _CENTER[1] + int((gaze[1] + tilt_offset_y) * _GAZE_MAX_PX)
     pygame.draw.circle(surf, iris_color, (cx, cy), _IRIS_R)
     inner = tuple(max(0, c - 80) for c in iris_color)
     pygame.draw.circle(surf, inner, (cx, cy), _IRIS_R - 6, width=4)
@@ -183,7 +198,10 @@ class IdleRenderer:
             if app_state.pupil_size is not None
             else 0.45 + 0.10 * math.sin(t * 0.6)
         )
-        for surf in (left, right):
+        for surf, tilt in zip(
+            (left, right),
+            (app_state.tilt_left_deg, app_state.tilt_right_deg),
+        ):
             _draw_eye(
                 surf,
                 iris_color=app_state.iris_color,
@@ -191,6 +209,7 @@ class IdleRenderer:
                 gaze=self._gaze,
                 eyelid_top=eyelid,
                 eyelid_bottom=eyelid,
+                tilt_deg=tilt,
             )
 
 
@@ -207,7 +226,10 @@ class ListeningRenderer:
             _ease(self._gaze[1], target[1], dt, 0.10),
         )
         pupil = app_state.pupil_size if app_state.pupil_size is not None else 0.85
-        for surf in (left, right):
+        for surf, tilt in zip(
+            (left, right),
+            (app_state.tilt_left_deg, app_state.tilt_right_deg),
+        ):
             _draw_eye(
                 surf,
                 iris_color=app_state.iris_color,
@@ -215,6 +237,7 @@ class ListeningRenderer:
                 gaze=self._gaze,
                 eyelid_top=0.0,
                 eyelid_bottom=0.0,
+                tilt_deg=tilt,
             )
 
 
@@ -243,7 +266,10 @@ class ThinkingRenderer:
             rng=self._rng,
         )
         pupil = app_state.pupil_size if app_state.pupil_size is not None else 0.40
-        for surf in (left, right):
+        for surf, tilt in zip(
+            (left, right),
+            (app_state.tilt_left_deg, app_state.tilt_right_deg),
+        ):
             _draw_eye(
                 surf,
                 iris_color=app_state.iris_color,
@@ -252,6 +278,7 @@ class ThinkingRenderer:
                 eyelid_top=eyelid,
                 eyelid_bottom=eyelid,
                 squint=0.20,
+                tilt_deg=tilt,
             )
 
 
@@ -270,7 +297,10 @@ class SpeakingRenderer:
         base = app_state.pupil_size if app_state.pupil_size is not None else 0.50
         pupil = max(0.0, min(1.0, base + 0.08 * math.sin(t * 5.0) + self._noise))
         gaze = (0.04 * math.sin(t * 3.0) + self._noise * 0.4, 0.03 * math.sin(t * 2.5))
-        for surf in (left, right):
+        for surf, tilt in zip(
+            (left, right),
+            (app_state.tilt_left_deg, app_state.tilt_right_deg),
+        ):
             _draw_eye(
                 surf,
                 iris_color=app_state.iris_color,
@@ -278,6 +308,7 @@ class SpeakingRenderer:
                 gaze=gaze,
                 eyelid_top=0.0,
                 eyelid_bottom=0.0,
+                tilt_deg=tilt,
             )
 
 
@@ -286,7 +317,10 @@ class HappyRenderer:
 
     def render(self, left, right, app_state, t, dt):
         pupil = app_state.pupil_size if app_state.pupil_size is not None else 0.22
-        for surf in (left, right):
+        for surf, tilt in zip(
+            (left, right),
+            (app_state.tilt_left_deg, app_state.tilt_right_deg),
+        ):
             _draw_eye(
                 surf,
                 iris_color=app_state.iris_color,
@@ -294,6 +328,7 @@ class HappyRenderer:
                 gaze=(0.0, -0.10),  # look slightly up
                 eyelid_top=0.10,
                 eyelid_bottom=0.65,
+                tilt_deg=tilt,
             )
 
 
@@ -310,6 +345,7 @@ class ConfusedRenderer:
             gaze=(0.05 + wobble, -0.18),
             eyelid_top=0.0,
             eyelid_bottom=0.0,
+            tilt_deg=app_state.tilt_left_deg,
         )
         _draw_eye(
             right,
@@ -319,6 +355,7 @@ class ConfusedRenderer:
             eyelid_top=0.22,
             eyelid_bottom=0.05,
             squint=0.12,
+            tilt_deg=app_state.tilt_right_deg,
         )
 
 
@@ -361,7 +398,10 @@ class ErrorRenderer:
         flash = (t * 9.0) % 1.0 < 0.04
         color = self._RED_FLASH if flash else self._RED
         pupil = app_state.pupil_size if app_state.pupil_size is not None else 0.5
-        for surf in (left, right):
+        for surf, tilt in zip(
+            (left, right),
+            (app_state.tilt_left_deg, app_state.tilt_right_deg),
+        ):
             _draw_eye(
                 surf,
                 iris_color=color,
@@ -369,6 +409,7 @@ class ErrorRenderer:
                 gaze=self._jitter,
                 eyelid_top=0.0,
                 eyelid_bottom=0.0,
+                tilt_deg=tilt,
             )
 
 
