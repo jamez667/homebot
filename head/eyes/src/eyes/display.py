@@ -40,7 +40,8 @@ _INIT_SEQUENCE: list[tuple[int, bytes]] = [
     (0x8E, bytes([0xFF])),
     (0x8F, bytes([0xFF])),
     (0xB6, bytes([0x00, 0x20])),
-    (0x36, bytes([0x08])),  # MADCTL: BGR, no rotation. Flip bits if mirror is wrong.
+    # MADCTL (0x36) is applied per-panel by _init_panel() so each eye can
+    # be rotated independently. See _rotation_to_madctl() below.
     (0x3A, bytes([0x05])),  # COLMOD: 16 bits/pixel (RGB565)
     (0x90, bytes([0x08, 0x08, 0x08, 0x08])),
     (0xBD, bytes([0x06])),
@@ -87,6 +88,25 @@ _DISPLAY_ON = (0x29, b"")
 _SLEEP_AFTER_DISPLAY_ON_S = 0.020
 
 
+_MADCTL_BGR = 0x08
+_MADCTL_MY = 0x80
+_MADCTL_MX = 0x40
+_MADCTL_MV = 0x20
+
+
+def _rotation_to_madctl(deg: int) -> int:
+    """Map a 0/90/180/270 rotation to a GC9A01 MADCTL byte (BGR preserved)."""
+    if deg == 0:
+        return _MADCTL_BGR
+    if deg == 90:
+        return _MADCTL_MV | _MADCTL_MX | _MADCTL_BGR
+    if deg == 180:
+        return _MADCTL_MY | _MADCTL_MX | _MADCTL_BGR
+    if deg == 270:
+        return _MADCTL_MV | _MADCTL_MY | _MADCTL_BGR
+    raise ValueError(f"rotation must be 0/90/180/270, got {deg}")
+
+
 def rgb888_to_rgb565_be(arr: np.ndarray) -> bytes:
     """Convert an (H, W, 3) uint8 RGB array to big-endian RGB565 bytes."""
     if arr.ndim != 3 or arr.shape[2] != 3 or arr.dtype != np.uint8:
@@ -111,9 +131,13 @@ class DualDisplay:
         rst_pin: int = config.RST_PIN,
         width: int = config.DISPLAY_WIDTH,
         height: int = config.DISPLAY_HEIGHT,
+        left_rotation_deg: int = config.LEFT_DISPLAY_ROTATION_DEG,
+        right_rotation_deg: int = config.RIGHT_DISPLAY_ROTATION_DEG,
     ) -> None:
         self.width = width
         self.height = height
+        self._left_madctl = _rotation_to_madctl(left_rotation_deg)
+        self._right_madctl = _rotation_to_madctl(right_rotation_deg)
 
         self._dc = OutputDevice(dc_pin, initial_value=False)
         self._rst = OutputDevice(rst_pin, initial_value=True)
@@ -131,8 +155,8 @@ class DualDisplay:
 
     def init(self) -> None:
         self._reset()
-        self._init_panel(self._left)
-        self._init_panel(self._right)
+        self._init_panel(self._left, self._left_madctl)
+        self._init_panel(self._right, self._right_madctl)
 
     def _reset(self) -> None:
         self._rst.on()
@@ -149,9 +173,10 @@ class DualDisplay:
             self._dc.on()
             spi.writebytes2(data)
 
-    def _init_panel(self, spi: spidev.SpiDev) -> None:
+    def _init_panel(self, spi: spidev.SpiDev, madctl: int) -> None:
         for cmd, data in _INIT_SEQUENCE:
             self._write_cmd(spi, cmd, data)
+        self._write_cmd(spi, 0x36, bytes([madctl]))
         time.sleep(_SLEEP_AFTER_SLEEP_OUT_S)
         self._write_cmd(spi, *_DISPLAY_ON)
         time.sleep(_SLEEP_AFTER_DISPLAY_ON_S)

@@ -24,6 +24,31 @@ sudo apt-get install -y -qq \
     liblgpio1 liblgpio-dev \
     swig
 
+# Enable the BCM2837 hardware-PWM channels on GPIO 12 (PWM0) and GPIO 13
+# (PWM1) for the eye-tilt servos. Without this overlay /sys/class/pwm/pwmchip0
+# is absent and the renderer falls back to no-op. Idempotent — only appends
+# if no pwm-2chan line is already present (a prior install may have used a
+# different pin pair; we don't second-guess the existing line).
+BOOT_CONFIG=/boot/firmware/config.txt
+PWM_OVERLAY='dtoverlay=pwm-2chan,pin=12,func=4,pin2=13,func2=4'
+if ! grep -qE '^dtoverlay=pwm-2chan' "$BOOT_CONFIG"; then
+    echo "Adding pwm-2chan dtoverlay to $BOOT_CONFIG (reboot required to take effect)."
+    printf '\n# Hardware PWM for eye-tilt servos (eyes project)\n%s\n' "$PWM_OVERLAY" \
+        | sudo tee -a "$BOOT_CONFIG" >/dev/null
+    PWM_OVERLAY_ADDED=1
+fi
+
+# Disable analog audio. snd_bcm2835 (loaded by dtparam=audio=on) routes
+# audio through the same hardware-PWM peripheral that pwm-2chan claims, and
+# the audio driver wins silently — pwmchip0 appears writable but no signal
+# reaches the pins. This Pi doesn't use analog audio (no jack; speaker is
+# on the Jetson via I2S), so we comment the line out. Idempotent.
+if grep -qE '^dtparam=audio=on' "$BOOT_CONFIG"; then
+    echo "Disabling dtparam=audio=on in $BOOT_CONFIG (conflicts with pwm-2chan; reboot required)."
+    sudo sed -i 's|^dtparam=audio=on|#dtparam=audio=on  # disabled: conflicts with pwm-2chan (eyes project)|' "$BOOT_CONFIG"
+    AUDIO_DISABLED=1
+fi
+
 # venv
 if [[ ! -d .venv ]]; then
     python3 -m venv .venv
@@ -45,7 +70,13 @@ cat <<EOF
 eyes installed at: $PROJECT_ROOT
 venv:              $PROJECT_ROOT/.venv
 systemd unit:      /etc/systemd/system/eyes.service (installed, NOT enabled)
-
+${PWM_OVERLAY_ADDED:+
+*** REBOOT REQUIRED: pwm-2chan dtoverlay was added. Run "sudo reboot" before
+    starting eyes.service so /sys/class/pwm/pwmchip0 becomes available. ***
+}${AUDIO_DISABLED:+
+*** REBOOT REQUIRED: dtparam=audio=on was disabled (conflicts with pwm-2chan).
+    Run "sudo reboot" before starting eyes.service. ***
+}
 To enable + start (does not auto-run on this install):
   sudo systemctl enable --now eyes.service
 

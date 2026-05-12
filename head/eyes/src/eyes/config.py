@@ -20,23 +20,35 @@ RST_PIN: int = 27
 DISPLAY_WIDTH: int = 240
 DISPLAY_HEIGHT: int = 240
 
+# Per-panel hardware rotation, applied via the GC9A01 MADCTL register so the
+# rotation is free (no per-frame transform). Must be one of 0, 90, 180, 270.
+# Screens are mounted sideways on opposite sides of the head, so left and
+# right need opposite rotations to keep the rendered image upright. If the
+# eyes end up upside-down, swap these two values.
+LEFT_DISPLAY_ROTATION_DEG: int = 90
+RIGHT_DISPLAY_ROTATION_DEG: int = 270
+
 UDP_HOST: str = "0.0.0.0"
 UDP_PORT: int = 5005
 
 TARGET_FPS: int = 30
 
 # Per-eye tilt servos (DSPower DS-S007M micro hobby servos, 1-2 ms PWM @ 50 Hz).
-# Pin 12 = GPIO 18 = hardware PWM0, pin 35 = GPIO 19 = hardware PWM1 — using
+# Pin 32 = GPIO 12 = hardware PWM0, pin 33 = GPIO 13 = hardware PWM1 — using
 # the hardware channels so the eye-renderer's pygame loop can't jitter the
 # servo timing. Range is downward-only: 0 deg = level, +25 deg = full droop
 # (Wall-E-style emotion). Adjust EYE_TILT_*_PULSE_S to match your linkage.
-EYE_LEFT_TILT_PIN: int = 18
-EYE_RIGHT_TILT_PIN: int = 19
+EYE_LEFT_TILT_PIN: int = 12
+EYE_RIGHT_TILT_PIN: int = 13
 EYE_TILT_MAX_DEG: float = 25.0  # full droop
 EYE_TILT_MIN_DEG: float = 0.0   # neutral
 
-# Pulse widths driving the servo. 1.5 ms is the typical neutral. We map
-# 0..25 deg onto a 0..max-droop slice of the pulse range. Sign of the
-# delta depends on which way the servo horn faces; flip if needed.
-EYE_TILT_NEUTRAL_PULSE_S: float = 0.0015
-EYE_TILT_FULL_DROOP_PULSE_S: float = 0.00125  # 1.25 ms = 25 deg down on our mount
+# Pulse widths driving the servos. Per-eye because (a) the two servos are
+# mounted opposite-handed, so the right eye's droop direction is the
+# inverted pulse direction, and (b) the mechanical zero of each linkage
+# isn't exactly at 1.5 ms — measured by trimming until each eye sits level.
+# tilt=0 -> NEUTRAL, tilt=MAX -> FULL_DROOP, linear interpolation between.
+EYE_LEFT_TILT_NEUTRAL_PULSE_S: float = 0.00158
+EYE_LEFT_TILT_FULL_DROOP_PULSE_S: float = 0.00133  # left droops by decreasing pulse
+EYE_RIGHT_TILT_NEUTRAL_PULSE_S: float = 0.00150
+EYE_RIGHT_TILT_FULL_DROOP_PULSE_S: float = 0.00175  # right droops by increasing pulse

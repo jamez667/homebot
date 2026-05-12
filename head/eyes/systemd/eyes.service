@@ -9,6 +9,17 @@ User=jcnash
 Group=jcnash
 SupplementaryGroups=spi gpio
 WorkingDirectory=/home/jcnash/homebot/head/eyes
+# Export hardware-PWM channels 0 (GPIO 18) and 1 (GPIO 19) and hand
+# ownership to the gpio group so the renderer (running as jcnash) can
+# write period / duty_cycle / enable. Runs as root via the "+" prefix.
+# Each step uses "|| true" because re-exporting an already-exported
+# channel returns EBUSY, which is fine.
+ExecStartPre=+/bin/sh -c '\
+    [ -d /sys/class/pwm/pwmchip0 ] || { echo "pwmchip0 missing — pwm-2chan dtoverlay not active (reboot needed?)" >&2; exit 1; }; \
+    [ -d /sys/class/pwm/pwmchip0/pwm0 ] || echo 0 > /sys/class/pwm/pwmchip0/export || true; \
+    [ -d /sys/class/pwm/pwmchip0/pwm1 ] || echo 1 > /sys/class/pwm/pwmchip0/export || true; \
+    chgrp -R gpio /sys/class/pwm/pwmchip0/ 2>/dev/null || true; \
+    chmod -R g+rwX /sys/class/pwm/pwmchip0/ 2>/dev/null || true'
 ExecStart=/home/jcnash/homebot/head/eyes/.venv/bin/python -m eyes
 Restart=on-failure
 RestartSec=2
