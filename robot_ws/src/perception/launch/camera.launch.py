@@ -4,6 +4,11 @@ Runs ros-humble-usb-cam against /dev/video0 (the InnoMaker 1080p UVC
 webcam). MJPEG path so the camera does the JPEG encoding on-chip and
 the host only pays the JPEG decode cost for downstream consumers.
 Resolution and rate set conservatively — VLM downscales anyway.
+
+The camera is physically mounted upside-down on the head, so a small
+sidecar (perception/image_rotate_node) decodes each JPEG, rotates 180°,
+and republishes on /image_rotated/compressed. Downstream vision
+consumers (voice_node, MCP look_around) subscribe to the rotated topic.
 """
 
 from launch import LaunchDescription
@@ -35,6 +40,13 @@ def generate_launch_description() -> LaunchDescription:
                     ("image_raw/compressed", "/image_raw/compressed"),
                     ("camera_info", "/camera_info"),
                 ],
+            ),
+            Node(
+                package="perception",
+                executable="image_rotate_node",
+                name="image_rotate_node",
+                output="screen",
+                parameters=[{"rotation_deg": 180}],
             ),
         ]
     )

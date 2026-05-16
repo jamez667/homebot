@@ -36,7 +36,32 @@ import webrtcvad
 from openwakeword.model import Model as WakeModel
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
+
+# Substrings (case-insensitive) that route the turn through Gemini Vision
+# on the latest camera frame instead of the text LLM. Keep tight — a stray
+# "look" in a non-vision question shouldn't trigger a 6 s Gemini call.
+_VISION_TRIGGERS = (
+    "what do you see",
+    "what can you see",
+    "can you see",
+    "look around",
+    "look at this",
+    "look at that",
+    "look at the",
+    "describe what",
+    "describe this",
+    "describe that",
+    "describe the",
+    "what's that",
+    "what's this",
+    "what is that",
+    "what is this",
+    "what color",
+    "what's in front",
+    "what is in front",
+)
 
 SR = 16000
 WW_CHUNK = 1280  # 80 ms @ 16 kHz — openWakeWord's expected step
@@ -119,6 +144,19 @@ class VoiceNode(Node):
         self._stream_first_resp_at: Optional[float] = None
         self._stream_all_done = threading.Event()
 
+        # Vision routing. When the prompt contains a vision trigger phrase,
+        # we send the latest camera frame to Gemini Vision instead of the
+        # text LLM. Gemini client init is lazy so the node still runs when
+        # GEMINI_API_KEY isn't set (vision turns just speak an apology).
+        self.declare_parameter("enable_vision", True)
+        self.declare_parameter("vision_model", "gemini-2.5-flash")
+        self._enable_vision: bool = bool(gp("enable_vision").value)
+        self._vision_model: str = gp("vision_model").value
+        self._vision_client = None
+        self._frame_lock = threading.Lock()
+        self._latest_jpeg: Optional[bytes] = None
+        self._latest_format: str = "jpeg"
+
         Path(self._captures_dir).mkdir(parents=True, exist_ok=True)
 
         self.get_logger().info(
@@ -138,6 +176,16 @@ class VoiceNode(Node):
         self.create_subscription(String, "/stt/response", self._on_stt, 10)
         self.create_subscription(String, "/llm/response", self._on_llm, 10)
         self.create_subscription(String, "/tts/response", self._on_tts, 10)
+        if self._enable_vision:
+            # /image_rotated/compressed is the head-camera feed after the
+            # perception/image_rotate_node has flipped it 180° (the InnoMaker
+            # is mounted upside-down on the head).
+            self.create_subscription(
+                CompressedImage,
+                "/image_rotated/compressed",
+                self._on_compressed,
+                10,
+            )
 
         self._state = STATE_IDLE
         self._state_lock = threading.Lock()
@@ -202,6 +250,13 @@ class VoiceNode(Node):
         r = self._parse(msg)
         self._llm_text = r.get("text") if r.get("ok") else None
         self._llm_event.set()
+
+    def _on_compressed(self, msg: CompressedImage) -> None:
+        fmt = (msg.format or "jpeg").lower()
+        mime = "png" if "png" in fmt else "jpeg"
+        with self._frame_lock:
+            self._latest_jpeg = bytes(msg.data)
+            self._latest_format = mime
 
     def _on_tts(self, msg: String) -> None:
         r = self._parse(msg)
@@ -280,7 +335,13 @@ class VoiceNode(Node):
     def _handle_wake(self) -> None:
         t_wake = time.monotonic()
         self._set_state(STATE_CAPTURE)
-        self._drain_queue()
+        # NOTE: we deliberately do NOT drain the audio queue here. Draining
+        # discards the ~600–800 ms of frames buffered behind openWakeWord's
+        # lookback, which is exactly the audio of the user's first words if
+        # they don't pause after "hey jarvis". The wake phrase ends up in
+        # the transcript instead, which is fine: vision-keyword matching
+        # still works, the LLM tolerates the prefix, and we stop clipping
+        # "what do" off "what do you see".
         utt, speculated_text = self._capture_utterance()
         t_capture = time.monotonic()
         if utt is None:
@@ -308,7 +369,10 @@ class VoiceNode(Node):
 
         self._set_state(STATE_SPEAK)
         t_llm_start = time.monotonic()
-        if self._stream_llm:
+        route = "vision" if self._is_vision_request(text) else "llm"
+        if route == "vision":
+            reply, first_tts_at = self._handle_vision_turn(text)
+        elif self._stream_llm:
             reply, first_tts_at = self._stream_llm_to_tts(text)
         else:
             reply = self._do_llm(text) or ""
@@ -316,6 +380,7 @@ class VoiceNode(Node):
             if reply:
                 self._do_tts(reply)
         t_speak_end = time.monotonic()
+        self.get_logger().info(f"route: {route}")
 
         if not reply:
             self.get_logger().warn("llm produced no reply; back to idle")
@@ -435,6 +500,10 @@ class VoiceNode(Node):
                     "temperature": "0",
                     "language": "en",
                     "response_format": "json",
+                    # initial_prompt biases the decoder so it doesn't drop
+                    # the first word on short clips. Every utterance here
+                    # comes right after "hey jarvis", so seed with that.
+                    "prompt": "Hey Jarvis,",
                 },
                 timeout=self._stt_timeout,
             )
@@ -482,6 +551,94 @@ class VoiceNode(Node):
             self.get_logger().warn("llm timed out")
             return None
         return self._llm_text
+
+    def _is_vision_request(self, text: str) -> bool:
+        if not self._enable_vision:
+            return False
+        low = text.lower()
+        return any(t in low for t in _VISION_TRIGGERS)
+
+    def _ensure_vision_client(self) -> Optional[str]:
+        """Lazy-init Gemini client. Returns an error message or None."""
+        if self._vision_client is not None:
+            return None
+        if not os.environ.get("GEMINI_API_KEY"):
+            return "GEMINI_API_KEY is not set"
+        try:
+            from google import genai
+
+            self._vision_client = genai.Client()
+            return None
+        except Exception as e:
+            return f"Gemini client init failed: {e}"
+
+    def _handle_vision_turn(
+        self, prompt: str
+    ) -> tuple[str, Optional[float]]:
+        """Vision route: latest camera frame + prompt → Gemini → TTS."""
+        with self._frame_lock:
+            jpeg = self._latest_jpeg
+            mime = self._latest_format
+
+        # Reset streaming-TTS state so the drain math at the end works.
+        with self._stream_lock:
+            self._stream_expected = 0
+            self._stream_received = 0
+            self._stream_total_audio_ms = 0
+            self._stream_first_resp_at = None
+            self._stream_all_done.clear()
+
+        def _say(text: str) -> tuple[str, Optional[float]]:
+            """Helper: dispatch a single chunk and wait for drain."""
+            first_dispatch = time.monotonic()
+            self._dispatch_tts(text)
+            if not self._stream_all_done.wait(timeout=self._tts_timeout):
+                self.get_logger().warn("vision tts response timed out")
+            with self._stream_lock:
+                first_resp_at = self._stream_first_resp_at
+                total_audio_ms = self._stream_total_audio_ms
+            if first_resp_at is not None:
+                drain_until = first_resp_at + total_audio_ms / 1000.0 + 0.4
+                remaining = drain_until - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+            return text, first_dispatch
+
+        if jpeg is None:
+            return _say("I can't see anything yet — the camera isn't ready.")
+
+        err = self._ensure_vision_client()
+        if err:
+            return _say(f"My eyes aren't online: {err}.")
+
+        try:
+            from google.genai import types
+
+            t0 = time.monotonic()
+            resp = self._vision_client.models.generate_content(
+                model=self._vision_model,
+                contents=[
+                    types.Part.from_bytes(
+                        data=jpeg, mime_type=f"image/{mime}"
+                    ),
+                    (
+                        "You are looking through your camera. Answer the "
+                        "question in one or two short sentences. No emojis.\n"
+                        f"Question: {prompt}"
+                    ),
+                ],
+            )
+            wall_ms = int((time.monotonic() - t0) * 1000)
+        except Exception as e:
+            return _say(f"Vision call failed: {e}")
+
+        text = (getattr(resp, "text", None) or "").strip()
+        if not text:
+            return _say("I couldn't make sense of what I see.")
+        self.get_logger().info(
+            f"gemini vision: {wall_ms} ms ({len(jpeg)} byte {mime})"
+        )
+        return _say(text)
 
     def _stream_llm_to_tts(self, prompt: str) -> tuple[str, Optional[float]]:
         """Stream tokens from Ollama, dispatch each completed sentence to

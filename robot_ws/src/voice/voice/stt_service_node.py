@@ -36,11 +36,16 @@ class STTServiceNode(Node):
         self.declare_parameter("default_language", "en")
         self.declare_parameter("request_timeout_s", 15.0)
         self.declare_parameter("temperature", 0.0)
+        # initial_prompt biases whisper's decoder. Every captured utterance
+        # in this project follows "hey jarvis", so seeding the prompt with
+        # that recovers the first word that whisper would otherwise drop.
+        self.declare_parameter("initial_prompt", "Hey Jarvis,")
 
         self._url: str = self.get_parameter("server_url").value
         self._default_language: str = self.get_parameter("default_language").value
         self._timeout: float = float(self.get_parameter("request_timeout_s").value)
         self._temperature: float = float(self.get_parameter("temperature").value)
+        self._initial_prompt: str = self.get_parameter("initial_prompt").value
 
         self._session = requests.Session()
 
@@ -77,14 +82,17 @@ class STTServiceNode(Node):
         try:
             t0 = time.monotonic()
             with open(path, "rb") as f:
+                data = {
+                    "temperature": str(self._temperature),
+                    "language": language,
+                    "response_format": "json",
+                }
+                if self._initial_prompt:
+                    data["prompt"] = self._initial_prompt
                 resp = self._session.post(
                     self._url,
                     files={"file": (os.path.basename(path), f, "audio/wav")},
-                    data={
-                        "temperature": str(self._temperature),
-                        "language": language,
-                        "response_format": "json",
-                    },
+                    data=data,
                     timeout=self._timeout,
                 )
             transcribe_ms = int((time.monotonic() - t0) * 1000)

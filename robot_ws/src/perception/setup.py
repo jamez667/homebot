@@ -27,6 +27,7 @@ setup(
     entry_points={
         "console_scripts": [
             f"perception_node = {package_name}.perception_node:main",
+            f"image_rotate_node = {package_name}.image_rotate_node:main",
         ],
     },
 )
