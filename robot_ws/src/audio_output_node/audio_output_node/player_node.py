@@ -27,6 +27,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import wave
 
 import rclpy
@@ -53,26 +54,13 @@ class PlayerNode(Node):
         self._device: str = self.get_parameter("alsa_device").value
         self._aplay: str = self.get_parameter("aplay_binary").value
 
-        # one open subprocess for the whole node lifetime
-        self._proc = subprocess.Popen(
-            [
-                self._aplay,
-                "-q",
-                "-D",
-                self._device,
-                "-t",
-                "raw",
-                "-f",
-                "S16_LE",
-                "-r",
-                str(_SR),
-                "-c",
-                str(_CHANNELS),
-            ],
-            stdin=subprocess.PIPE,
-        )
-        if self._proc.stdin is None:
-            raise RuntimeError("aplay did not expose stdin pipe")
+        # At boot the I2S device can be momentarily busy (PulseAudio
+        # probing it, or the kernel module not yet ready). aplay exits
+        # immediately in that case; without a retry the play loop hits
+        # BrokenPipe on its first silence write and the node sits dead
+        # for the rest of its life. Retry until aplay stays alive past
+        # a short settle window, or give up after timeout_s.
+        self._proc = self._spawn_aplay(timeout_s=30.0)
 
         self._queue: queue.Queue[str] = queue.Queue()
         self._stop = threading.Event()
@@ -87,6 +75,50 @@ class PlayerNode(Node):
             f"audio_player_node ready: device={self._device} "
             f"(persistent stream, {_SR} Hz mono)"
         )
+
+    def _spawn_aplay(self, timeout_s: float) -> subprocess.Popen:
+        argv = [
+            self._aplay,
+            "-D", self._device,
+            "-t", "raw",
+            "-f", "S16_LE",
+            "-r", str(_SR),
+            "-c", str(_CHANNELS),
+        ]
+        deadline = time.monotonic() + timeout_s
+        attempt = 0
+        while True:
+            attempt += 1
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            if proc.stdin is None:
+                raise RuntimeError("aplay did not expose stdin pipe")
+            # aplay opens the ALSA device synchronously, so if the device
+            # is busy it dies within a few hundred ms. Sleep a tick then
+            # check whether it's still running.
+            time.sleep(0.3)
+            if proc.poll() is None:
+                if attempt > 1:
+                    self.get_logger().info(
+                        f"aplay live on attempt {attempt} ({self._device})"
+                    )
+                return proc
+            stderr = b""
+            try:
+                stderr = proc.stderr.read() if proc.stderr else b""
+            except Exception:
+                pass
+            msg = stderr.decode("utf-8", "replace").strip() or f"exit={proc.returncode}"
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"aplay failed to start on {self._device} after "
+                    f"{attempt} attempts: {msg}"
+                )
+            self.get_logger().warn(
+                f"aplay attempt {attempt} died ({msg}); retrying"
+            )
+            time.sleep(0.5)
 
     def _on_tts(self, msg: String) -> None:
         try:
