@@ -17,6 +17,7 @@ the heavy lifting; this node is just the orchestrator + mic owner.
 
 from __future__ import annotations
 
+import base64
 import datetime
 import io
 import json
@@ -364,6 +365,9 @@ class VoiceNode(Node):
         self._tracker_stop = threading.Event()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_frame_lock = threading.Lock()
+        # JPG bytes of the most recently detected face crop. Sent on
+        # /memory/store so memory_service_node can embed it for speaker ID.
+        self._latest_face_jpg: Optional[bytes] = None
 
         # Memory: synchronous retrieve before the LLM call, fire-and-forget
         # store after the turn. Retrieval uses request-id correlation
@@ -789,6 +793,21 @@ class VoiceNode(Node):
                 self.get_logger().info("face: no detection")
             return
         x1, y1, x2, y2 = (best * [w, h, w, h]).astype(int)
+        # Crop and JPG-encode the face so memory_service can embed it
+        # for speaker ID. Pad the bbox a bit (~15%) for context — the
+        # embedder is more accurate with some forehead + jaw included.
+        pad = int(0.15 * max(x2 - x1, y2 - y1))
+        cx1 = max(0, x1 - pad)
+        cy1 = max(0, y1 - pad)
+        cx2 = min(w, x2 + pad)
+        cy2 = min(h, y2 + pad)
+        crop = frame[cy1:cy2, cx1:cx2]
+        if crop.size > 0:
+            ok_enc, encoded = cv2.imencode(
+                ".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+            )
+            if ok_enc:
+                self._latest_face_jpg = encoded.tobytes()
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
         dx_px = cx - w / 2
         dy_px = cy - h / 2
@@ -977,7 +996,7 @@ class VoiceNode(Node):
         # queries can pull it back. Embedding + DB insert happen in
         # memory_service_node, off the critical path.
         if self._enable_memory:
-            self._store_turn(text, reply, route)
+            self._store_turn(text, reply, route, audio_path=wav_path)
 
         # In streaming mode, "stt" and "llm" cells are split differently:
         # the LLM time and the TTS time overlap. We log the time-to-first-
@@ -1239,17 +1258,33 @@ class VoiceNode(Node):
             self._memory_pending.pop(req_id, None)
         return pending.payload
 
-    def _store_turn(self, user_text: str, reply_text: str, route: str) -> None:
+    def _store_turn(
+        self,
+        user_text: str,
+        reply_text: str,
+        route: str,
+        audio_path: Optional[str] = None,
+    ) -> None:
         """Fire-and-forget: tell memory_service_node to embed and persist
-        this turn. Runs after speak-done so the user doesn't pay for it."""
+        this turn. Optionally includes a face JPG and audio path for the
+        identity layer. Runs after speak-done so the user doesn't pay for
+        the embedding work."""
+        payload: dict = {
+            "user_text": user_text,
+            "reply_text": reply_text,
+            "route": route,
+        }
+        if audio_path:
+            payload["audio_path"] = audio_path
+        # Snapshot the most recent face crop captured by the tracker.
+        # Cleared on each turn so we don't tag the next utterance with a
+        # face from minutes ago.
+        face = self._latest_face_jpg
+        self._latest_face_jpg = None
+        if face is not None:
+            payload["face_jpeg_b64"] = base64.b64encode(face).decode("ascii")
         msg = String()
-        msg.data = json.dumps(
-            {
-                "user_text": user_text,
-                "reply_text": reply_text,
-                "route": route,
-            }
-        )
+        msg.data = json.dumps(payload)
         self._memory_store_pub.publish(msg)
 
     def _build_system_prompt(self, mem: Optional[dict]) -> str:
@@ -1287,10 +1322,11 @@ class VoiceNode(Node):
                     if not u:
                         continue
                     age = _humanise_age(ep.get("created_at") or now_t, now_t)
+                    who = ep.get("speaker_name") or "they"
                     if r:
-                        lines.append(f'- {age}: they said "{u}", you replied "{r}"')
+                        lines.append(f'- {age}: {who} said "{u}", you replied "{r}"')
                     else:
-                        lines.append(f'- {age}: they said "{u}"')
+                        lines.append(f'- {age}: {who} said "{u}"')
                 if lines:
                     parts.append(
                         "Past related turns (for continuity, do not "

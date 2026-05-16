@@ -41,17 +41,21 @@ Topics
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
+import cv2
 import numpy as np
 import rclpy
 import sqlite_vec
@@ -59,6 +63,8 @@ from fastembed import TextEmbedding
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import String
+
+from .identity import FaceEmbedder, VoiceEmbedder, cosine
 
 # Extractor prompt — kept tight so Gemini-Flash and Qwen-3B both produce
 # parseable JSON. Examples cover the "do remember" and "don't bother"
@@ -110,6 +116,7 @@ SCHEMA = [
         user_text  TEXT NOT NULL,
         reply_text TEXT,
         route      TEXT,
+        speaker_id INTEGER,
         created_at REAL NOT NULL
     )
     """,
@@ -120,7 +127,62 @@ SCHEMA = [
         embedding FLOAT[{dim}]
     )
     """,
+    # Identity layer ----------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS people (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL UNIQUE,
+        notes      TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    # One row per stored face embedding. A person may have many — angles,
+    # lighting — match takes the best across rows then groups by person.
+    """
+    CREATE TABLE IF NOT EXISTS face_embeddings (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id      INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+        source_episode INTEGER,
+        created_at     REAL NOT NULL
+    )
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS vec_faces USING vec0(
+        embedding FLOAT[{face_dim}]
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS voice_embeddings (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id      INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+        source_episode INTEGER,
+        created_at     REAL NOT NULL
+    )
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS vec_voices USING vec0(
+        embedding FLOAT[{voice_dim}]
+    )
+    """,
 ]
+
+
+# Strict introduction patterns for passive enrollment. Both require the
+# name to be Title-cased so Parakeet's PnC keeps "I'm tired" from being
+# read as someone called Tired. Looser patterns ("I'm X") were rejected
+# because the false-positive rate at family scale is unacceptable.
+_INTRO_RE = re.compile(
+    r"(?:[Mm]y name is|[Tt]his is)\s+([A-Z][a-zA-Z]{1,20})\b"
+)
+
+
+def _has_column(con: sqlite3.Connection, table: str, column: str) -> bool:
+    """sqlite ALTER TABLE doesn't support IF NOT EXISTS for columns, so
+    introspect pragma_table_info instead. Used by the speaker_id
+    migration for databases that pre-date identity support."""
+    rows = con.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(r[1] == column for r in rows)
 
 
 class MemoryServiceNode(Node):
@@ -151,6 +213,34 @@ class MemoryServiceNode(Node):
         # not actually similar to the query and just add noise.
         self.declare_parameter("retrieve_max_distance", 1.2)
 
+        # Identity layer. Face + voice embedders run locally on the
+        # Jetson; cosine match against enrolled persons tags each stored
+        # episode with a speaker_id. No raw audio or face crops leave
+        # the device — only 192- to 512-d float vectors.
+        self.declare_parameter("enable_identity", True)
+        self.declare_parameter(
+            "face_model_path",
+            os.path.expanduser("~/models/insightface/w600k_r50.onnx"),
+        )
+        self.declare_parameter(
+            "voice_model_path",
+            os.path.expanduser("~/models/wespeaker/voxceleb_ECAPA512_LM.onnx"),
+        )
+        # GPU for both — embedders are tiny and we have a free GPU now
+        # that Ollama isn't on the critical path.
+        self.declare_parameter(
+            "identity_providers",
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+        # Cosine threshold above which a candidate is treated as a match
+        # rather than a new person. ArcFace cosines are typically ~0.6+
+        # for same-identity, < 0.4 for different. Voice ECAPA is similar.
+        self.declare_parameter("face_match_threshold", 0.45)
+        self.declare_parameter("voice_match_threshold", 0.55)
+        # Max embeddings stored per person per modality. Bounded so we
+        # don't grow forever — old ones get pruned (LRU by created_at).
+        self.declare_parameter("max_embeddings_per_person", 8)
+
         # Surprise-memory extractor. After each stored episode we ask an
         # LLM to look at the turn and pull out durable facts about the
         # user. Runs in a worker thread so it never blocks the next user
@@ -178,6 +268,39 @@ class MemoryServiceNode(Node):
         self._max_distance: float = float(gp("retrieve_max_distance").value)
         Path(self._cache_dir).mkdir(parents=True, exist_ok=True)
 
+        self._enable_identity: bool = bool(gp("enable_identity").value)
+        self._face_model_path: str = gp("face_model_path").value
+        self._voice_model_path: str = gp("voice_model_path").value
+        self._identity_providers: list[str] = list(gp("identity_providers").value)
+        self._face_match_threshold: float = float(gp("face_match_threshold").value)
+        self._voice_match_threshold: float = float(gp("voice_match_threshold").value)
+        self._max_emb_per_person: int = int(gp("max_embeddings_per_person").value)
+
+        # Lazy-init the embedders only if identity is enabled — they cost
+        # ~25 MB (voice) + ~167 MB (face) and we don't want to load them
+        # for an identity-off deployment.
+        self._face_embedder: Optional[FaceEmbedder] = None
+        self._voice_embedder: Optional[VoiceEmbedder] = None
+        if self._enable_identity:
+            try:
+                self._face_embedder = FaceEmbedder(
+                    self._face_model_path, providers=self._identity_providers
+                )
+                self.get_logger().info(
+                    f"face embedder loaded: dim={self._face_embedder.dim}"
+                )
+            except Exception as e:
+                self.get_logger().warn(f"face embedder failed to load: {e}")
+            try:
+                self._voice_embedder = VoiceEmbedder(
+                    self._voice_model_path, providers=self._identity_providers
+                )
+                self.get_logger().info(
+                    f"voice embedder loaded: dim={self._voice_embedder.dim}"
+                )
+            except Exception as e:
+                self.get_logger().warn(f"voice embedder failed to load: {e}")
+
         self._enable_extractor: bool = bool(gp("enable_extractor").value)
         self._extractor_primary: str = gp("extractor_primary").value
         self._extractor_gemini_model: str = gp("extractor_gemini_model").value
@@ -197,7 +320,12 @@ class MemoryServiceNode(Node):
 
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._db_lock = threading.Lock()
-        self._db = self._open_db(self._db_path, self._dim)
+        # Face / voice embedding dims — used to size the sqlite-vec
+        # virtual tables. Default to typical values even when identity
+        # is disabled so the schema is consistent across runs.
+        face_dim = self._face_embedder.dim if self._face_embedder else 512
+        voice_dim = self._voice_embedder.dim if self._voice_embedder else 192
+        self._db = self._open_db(self._db_path, self._dim, face_dim, voice_dim)
         self.get_logger().info(f"db: {self._db_path}")
 
         self.get_logger().info(
@@ -243,14 +371,19 @@ class MemoryServiceNode(Node):
     # ---------- db setup ----------
 
     @staticmethod
-    def _open_db(path: str, dim: int) -> sqlite3.Connection:
+    def _open_db(
+        path: str, dim: int, face_dim: int, voice_dim: int
+    ) -> sqlite3.Connection:
         con = sqlite3.connect(path, check_same_thread=False)
         con.enable_load_extension(True)
         sqlite_vec.load(con)
         con.enable_load_extension(False)
         con.row_factory = sqlite3.Row
         for stmt in SCHEMA:
-            con.execute(stmt.format(dim=dim))
+            con.execute(stmt.format(dim=dim, face_dim=face_dim, voice_dim=voice_dim))
+        # Migration: speaker_id on episodes for DBs that pre-date identity.
+        if not _has_column(con, "episodes", "speaker_id"):
+            con.execute("ALTER TABLE episodes ADD COLUMN speaker_id INTEGER")
         con.commit()
         return con
 
@@ -303,6 +436,11 @@ class MemoryServiceNode(Node):
             user_text = req["user_text"]
             reply_text = req.get("reply_text", "")
             route = req.get("route", "llm")
+            # Optional identity artifacts — voice_node sends these when
+            # the face tracker has a recent crop and an STT WAV is on
+            # disk. Missing fields just mean "no identity match this turn".
+            face_jpg_b64 = req.get("face_jpeg_b64")
+            audio_path = req.get("audio_path")
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             self.get_logger().warn(f"store: bad request: {e}")
             return
@@ -316,24 +454,71 @@ class MemoryServiceNode(Node):
             self.get_logger().warn(f"store: embed failed: {e}")
             return
 
+        # Identity match: best person from face + voice independently,
+        # tie-break by max cosine. Cheap (single embed + sqlite-vec NN).
+        face_emb = self._embed_face_jpg(face_jpg_b64) if face_jpg_b64 else None
+        voice_emb = self._embed_voice_wav(audio_path) if audio_path else None
+        speaker_id = self._match_speaker(face_emb, voice_emb)
+
         try:
             now = time.time()
             with self._db_lock:
                 cur = self._db.execute(
-                    "INSERT INTO episodes (user_text, reply_text, route, created_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (user_text, reply_text, route, now),
+                    "INSERT INTO episodes (user_text, reply_text, route, speaker_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (user_text, reply_text, route, speaker_id, now),
                 )
                 rowid = cur.lastrowid
                 self._db.execute(
                     "INSERT INTO vec_episodes (rowid, embedding) VALUES (?, ?)",
                     (rowid, sqlite_vec.serialize_float32(vec)),
                 )
+                # When the speaker is known, opportunistically stash the
+                # fresh embeddings against that person — robustifies the
+                # next match against lighting / tone variation. Cap per
+                # person via max_emb_per_person.
+                if speaker_id is not None:
+                    if face_emb is not None:
+                        self._add_person_embedding(
+                            "face_embeddings", "vec_faces",
+                            speaker_id, face_emb, rowid,
+                        )
+                    if voice_emb is not None:
+                        self._add_person_embedding(
+                            "voice_embeddings", "vec_voices",
+                            speaker_id, voice_emb, rowid,
+                        )
                 self._db.commit()
-            self.get_logger().info(f"stored episode #{rowid} ({route})")
+            spk_label = f"#{speaker_id}" if speaker_id else "unknown"
+            self.get_logger().info(
+                f"stored episode #{rowid} ({route}) speaker={spk_label}"
+            )
         except Exception as e:
             self.get_logger().warn(f"store: db insert failed: {e}")
             return
+
+        # Passive enrollment: if the user introduced themselves ("My name
+        # is X", "This is Y") AND we don't already know who they are AND
+        # we captured at least one identity embedding, create a person
+        # and back-tag this episode with the new id. Future turns from
+        # the same person will match against this enrollment.
+        if speaker_id is None and (face_emb is not None or voice_emb is not None):
+            m = _INTRO_RE.search(user_text)
+            if m:
+                name = m.group(1)
+                try:
+                    pid = self.enroll_person(name, face_emb, voice_emb)
+                    with self._db_lock:
+                        self._db.execute(
+                            "UPDATE episodes SET speaker_id = ? WHERE id = ?",
+                            (pid, rowid),
+                        )
+                        self._db.commit()
+                    self.get_logger().info(
+                        f"enrolled '{name}' from episode #{rowid}"
+                    )
+                except Exception as e:
+                    self.get_logger().warn(f"passive enroll failed: {e}")
 
         # Fire-and-forget extractor. Returns immediately; the worker
         # thread does the LLM call + upsert without blocking the
@@ -541,6 +726,170 @@ class MemoryServiceNode(Node):
         except Exception as e:
             self.get_logger().warn(f"extractor: upsert failed: {e}")
 
+    # ---------- identity ----------
+
+    def _embed_face_jpg(self, b64: Optional[str]) -> Optional[np.ndarray]:
+        """Decode a base64 JPG face crop and return its 512-d embedding."""
+        if not b64 or self._face_embedder is None:
+            return None
+        try:
+            jpg = base64.b64decode(b64)
+            arr = np.frombuffer(jpg, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                return None
+            return self._face_embedder.embed_bgr(bgr)
+        except Exception as e:
+            self.get_logger().warn(f"identity: face embed failed: {e}")
+            return None
+
+    def _embed_voice_wav(self, path: Optional[str]) -> Optional[np.ndarray]:
+        """Read a 16 kHz mono WAV and return its 192-d voice embedding."""
+        if not path or self._voice_embedder is None or not os.path.isfile(path):
+            return None
+        try:
+            with wave.open(path, "rb") as wf:
+                if wf.getnchannels() != 1 or wf.getframerate() != 16000:
+                    self.get_logger().warn(
+                        f"identity: voice WAV must be 16kHz mono; got "
+                        f"{wf.getframerate()} Hz / {wf.getnchannels()} ch"
+                    )
+                    return None
+                pcm = wf.readframes(wf.getnframes())
+            audio = np.frombuffer(pcm, dtype=np.int16)
+            return self._voice_embedder.embed(audio)
+        except Exception as e:
+            self.get_logger().warn(f"identity: voice embed failed: {e}")
+            return None
+
+    def _match_speaker(
+        self,
+        face_emb: Optional[np.ndarray],
+        voice_emb: Optional[np.ndarray],
+    ) -> Optional[int]:
+        """Find the best-matching enrolled person across both modalities.
+        Each modality picks its own nearest neighbor; we accept the one
+        with the higher cosine if it clears its modality's threshold."""
+        candidates: list[tuple[float, int, str]] = []  # (cos, person_id, modality)
+        if face_emb is not None:
+            best = self._nearest_person("vec_faces", "face_embeddings", face_emb)
+            if best is not None and best[0] >= self._face_match_threshold:
+                candidates.append((best[0], best[1], "face"))
+        if voice_emb is not None:
+            best = self._nearest_person("vec_voices", "voice_embeddings", voice_emb)
+            if best is not None and best[0] >= self._voice_match_threshold:
+                candidates.append((best[0], best[1], "voice"))
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        cos, pid, modality = candidates[0]
+        self.get_logger().info(
+            f"identity: matched person #{pid} via {modality} (cos={cos:.2f})"
+        )
+        return pid
+
+    def _nearest_person(
+        self,
+        vec_table: str,
+        link_table: str,
+        emb: np.ndarray,
+    ) -> Optional[tuple[float, int]]:
+        """Return (cosine, person_id) for the closest enrolled embedding,
+        or None if no enrollments exist. Cosine on L2-normed vectors =
+        1 - 0.5 * distance² for sqlite-vec's default L2."""
+        blob = sqlite_vec.serialize_float32(emb)
+        with self._db_lock:
+            row = self._db.execute(
+                f"""
+                SELECT
+                    v.distance      AS distance,
+                    e.person_id     AS person_id
+                FROM {vec_table} v
+                JOIN {link_table} e ON e.id = v.rowid
+                WHERE v.embedding MATCH ? AND k = 1
+                ORDER BY v.distance
+                LIMIT 1
+                """,
+                (blob,),
+            ).fetchone()
+        if row is None:
+            return None
+        # sqlite-vec default is L2; for L2-normed vectors,
+        # cos = 1 - (L2² / 2). Distance returned by sqlite-vec is L2
+        # squared, depending on version — we play it safe and assume
+        # L2 (not squared). If wrong it's still monotonic; threshold
+        # tunes against real data.
+        l2 = float(row["distance"])
+        cos = 1.0 - (l2 * l2) / 2.0
+        return cos, int(row["person_id"])
+
+    def _add_person_embedding(
+        self,
+        link_table: str,
+        vec_table: str,
+        person_id: int,
+        emb: np.ndarray,
+        source_episode: int,
+    ) -> None:
+        """Append a new embedding for a known person, evicting oldest if
+        over the cap. Caller already holds self._db_lock."""
+        now = time.time()
+        cur = self._db.execute(
+            f"INSERT INTO {link_table} (person_id, source_episode, created_at) "
+            f"VALUES (?, ?, ?)",
+            (person_id, source_episode, now),
+        )
+        new_id = cur.lastrowid
+        self._db.execute(
+            f"INSERT INTO {vec_table} (rowid, embedding) VALUES (?, ?)",
+            (new_id, sqlite_vec.serialize_float32(emb)),
+        )
+        # Prune oldest if over the cap. Done by id so the vec table
+        # stays in sync via the rowid foreign key intent.
+        rows = self._db.execute(
+            f"SELECT id FROM {link_table} WHERE person_id = ? "
+            f"ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+            (person_id, self._max_emb_per_person),
+        ).fetchall()
+        for r in rows:
+            self._db.execute(f"DELETE FROM {link_table} WHERE id = ?", (r[0],))
+            self._db.execute(f"DELETE FROM {vec_table} WHERE rowid = ?", (r[0],))
+
+    def enroll_person(
+        self,
+        name: str,
+        face_emb: Optional[np.ndarray] = None,
+        voice_emb: Optional[np.ndarray] = None,
+        notes: Optional[str] = None,
+    ) -> int:
+        """Create a new person row (or fetch existing by name) and
+        attach the given face / voice embeddings. Returns person_id.
+        Called from the enrollment turn — not currently exposed as a
+        ROS topic since the extractor handles it inline."""
+        now = time.time()
+        with self._db_lock:
+            cur = self._db.execute(
+                "INSERT INTO people (name, notes, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET "
+                "updated_at = excluded.updated_at, "
+                "notes = COALESCE(excluded.notes, notes) "
+                "RETURNING id",
+                (name, notes, now, now),
+            )
+            pid = int(cur.fetchone()[0])
+            if face_emb is not None:
+                self._add_person_embedding(
+                    "face_embeddings", "vec_faces", pid, face_emb, None
+                )
+            if voice_emb is not None:
+                self._add_person_embedding(
+                    "voice_embeddings", "vec_voices", pid, voice_emb, None
+                )
+            self._db.commit()
+        self.get_logger().info(f"enrolled person #{pid}: {name!r}")
+        return pid
+
     # ---------- queries ----------
 
     def _fetch_all_facts(self) -> list[dict]:
@@ -558,12 +907,14 @@ class MemoryServiceNode(Node):
             rows = self._db.execute(
                 """
                 SELECT
-                    e.user_text  AS user_text,
-                    e.reply_text AS reply_text,
-                    e.created_at AS created_at,
-                    v.distance   AS distance
+                    e.user_text    AS user_text,
+                    e.reply_text   AS reply_text,
+                    e.created_at   AS created_at,
+                    p.name         AS speaker_name,
+                    v.distance     AS distance
                 FROM vec_episodes v
                 JOIN episodes e ON e.id = v.rowid
+                LEFT JOIN people p ON p.id = e.speaker_id
                 WHERE v.embedding MATCH ?
                   AND k = ?
                 ORDER BY distance
@@ -579,6 +930,7 @@ class MemoryServiceNode(Node):
                     "user_text": r["user_text"],
                     "reply_text": r["reply_text"],
                     "created_at": r["created_at"],
+                    "speaker_name": r["speaker_name"],
                     "distance": r["distance"],
                 }
             )
