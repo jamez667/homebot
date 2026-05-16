@@ -26,7 +26,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -48,10 +48,22 @@ def generate_launch_description() -> LaunchDescription:
 
     return LaunchDescription(
         [
-            _bool_arg("lidar", "true", "Run sllidar_ros2 (RPLIDAR C1)"),
-            _bool_arg("camera", "true", "Run usb_cam (InnoMaker UVC)"),
+            # lidar default is OFF until we actually need /scan (SLAM / Nav2).
+            # The C1 chews USB bandwidth that competes with the ReSpeaker on
+            # the same bus and isn't doing anything useful for the voice
+            # loop. Re-enable with `lidar:=true` when you start mapping.
+            _bool_arg("lidar", "false", "Run sllidar_ros2 (RPLIDAR C1)"),
+            # camera default is OFF: the camera's UVC altsetting allocation
+            # trips a JetPack-6 xHCI bug when it's the second isochronous
+            # device on the bus (alongside the ReSpeaker). voice_node opens
+            # /dev/video0 directly via cv2 on demand for vision turns, so
+            # we don't need usb_cam running 24/7. Re-enable with
+            # `camera:=true` if you want the continuous /image_raw stream
+            # (e.g. SLAM, MCP look_around).
+            _bool_arg("camera", "false", "Run usb_cam (InnoMaker UVC)"),
             _bool_arg("voice", "true", "Run llm + tts + stt + audio_output_node"),
             _bool_arg("voice_loop", "true", "Run voice_node (wake-word -> STT -> LLM -> TTS)"),
+            _bool_arg("memory", "true", "Run memory_service_node (SQLite + sqlite-vec)"),
             _bool_arg("mcp", "true", "Run MCP server on 0.0.0.0:8765"),
             _bool_arg("head", "false", "Run head_node servo_node (Waveshare adapter)"),
             _bool_arg("body", "false", "Run body_node serial_bridge_node (Pico)"),
@@ -84,22 +96,8 @@ def generate_launch_description() -> LaunchDescription:
                 parameters=[{"default_voice": "bm_george"}],
                 condition=IfCondition(LaunchConfiguration("voice")),
             ),
-            # whisper.cpp CUDA STT backend. stt_service_node is a thin client
-            # that POSTs WAVs here so the model stays resident in VRAM.
-            ExecuteProcess(
-                cmd=[
-                    os.path.expanduser("~/whisper.cpp/build/bin/whisper-server"),
-                    "-m", os.path.expanduser("~/whisper.cpp/models/ggml-base.en.bin"),
-                    "--host", "127.0.0.1",
-                    "--port", "8786",
-                    "-l", "en",
-                    "-t", "4",
-                    "-bs", "1",
-                ],
-                name="whisper_server",
-                output="screen",
-                condition=IfCondition(LaunchConfiguration("voice")),
-            ),
+            # stt_service_node now runs Parakeet TDT 0.6B v2 in-process via
+            # onnx-asr on CUDA — no separate whisper-server.
             Node(
                 package="voice",
                 executable="stt_service_node",
@@ -113,6 +111,15 @@ def generate_launch_description() -> LaunchDescription:
                 name="audio_player_node",
                 output="screen",
                 condition=IfCondition(LaunchConfiguration("voice")),
+            ),
+            # Memory: SQLite facts + sqlite-vec episode embeddings. CPU
+            # embedder by default so it doesn't fight Parakeet for VRAM.
+            Node(
+                package="memory",
+                executable="memory_service_node",
+                name="memory_service_node",
+                output="screen",
+                condition=IfCondition(LaunchConfiguration("memory")),
             ),
             # Voice loop (wake-word -> STT -> LLM -> TTS orchestrator)
             Node(

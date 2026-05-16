@@ -14,7 +14,7 @@ setup(
     zip_safe=True,
     maintainer="James Coles-Nash",
     maintainer_email="mail@jcnash.com",
-    description="Voice pipeline: ReSpeaker capture, openWakeWord, faster-whisper STT, Ollama LLM, Kokoro TTS.",
+    description="Voice pipeline: ReSpeaker capture, openWakeWord, Parakeet STT (ONNX), Ollama/Gemini LLM, Kokoro TTS.",
     license="Proprietary",
     tests_require=["pytest"],
     python_requires=">=3.10",

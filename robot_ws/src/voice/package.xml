@@ -3,7 +3,7 @@
 <package format="3">
   <name>voice</name>
   <version>0.0.1</version>
-  <description>Voice pipeline: ReSpeaker capture, openWakeWord, faster-whisper STT, Ollama LLM, Kokoro TTS.</description>
+  <description>Voice pipeline: ReSpeaker capture, openWakeWord, Parakeet STT (ONNX), Ollama/Gemini LLM, Kokoro TTS.</description>
   <maintainer email="mail@jcnash.com">James Coles-Nash</maintainer>
   <license>Proprietary</license>
 
