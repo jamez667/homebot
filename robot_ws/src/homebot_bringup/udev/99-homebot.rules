@@ -16,14 +16,17 @@
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="0005", \
     MODE:="0666", GROUP:="dialout", SYMLINK+="homebot_pico"
 
-# Waveshare bus servo adapter (CP210x, head pan/tilt).
-# Same chip family as the RPLIDAR C1 — distinguish by serial number.
-# When you have the adapter in hand:
-#   1. Plug it in.
-#   2. udevadm info -n /dev/ttyUSB1 | grep -i ID_SERIAL_SHORT
-#   3. Replace the placeholder below with the serial from step 2.
-#   4. sudo udevadm control --reload && sudo udevadm trigger
-#
-# SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", \
-#     ATTRS{serial}=="REPLACE_WITH_WAVESHARE_SERIAL", \
-#     MODE:="0666", GROUP:="dialout", SYMLINK+="homebot_head_bus"
+# ReSpeaker Mic Array v2.0 — userspace access to USB control transfers so
+# we can read the onboard DOA/VAD/AEC parameters from the XMOS XVF-3000
+# firmware. Audio capture works without this rule (UAC1.0is class-driver);
+# only the vendor control endpoint needs the extra permission.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0018", \
+    MODE:="0666", GROUP:="plugdev"
+
+# Waveshare bus servo adapter (head pan/tilt). The variant in use here
+# uses a WCH CH343 chip (1a86:55d3), enumerates as /dev/ttyACM*. The
+# serial is unique to this adapter so the symlink survives even if a
+# second CH34x device gets plugged in later.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", \
+    ATTRS{serial}=="5B14031981", \
+    MODE:="0666", GROUP:="dialout", SYMLINK+="homebot_head_bus"

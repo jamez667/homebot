@@ -137,13 +137,28 @@ def generate_launch_description() -> LaunchDescription:
                 output="screen",
                 condition=IfCondition(LaunchConfiguration("mcp")),
             ),
-            # Head pan/tilt (Waveshare bus servo)
+            # Head pan/tilt (Waveshare bus servo).
+            # Pan capped at ±10° because the eye-display ribbon cables
+            # are short and would bind on a full-range pan. Tilt is
+            # asymmetric: generous upward travel (so the camera can see
+            # the user's face) but constrained downward.
             Node(
                 package="head_node",
                 executable="servo_node",
                 name="head_servo_node",
                 output="screen",
-                parameters=[{"port": "/dev/homebot_head_bus"}],
+                parameters=[
+                    {
+                        "port": "/dev/homebot_head_bus",
+                        # Physical wiring on this robot is opposite the
+                        # head_servo_node defaults: ID 1 is tilt, ID 2 is pan.
+                        "pan_id": 2,
+                        "tilt_id": 1,
+                        "pan_limit_deg": 10.0,
+                        "tilt_min_deg": -10.0,
+                        "tilt_max_deg": 25.0,
+                    }
+                ],
                 condition=IfCondition(LaunchConfiguration("head")),
             ),
             # Body Pico (bumpers/current/grabber)

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -28,8 +29,12 @@ from std_msgs.msg import String
 
 from .feetech import REG_ID, Bus
 
-PAN_LIMIT_DEG = 90.0
-TILT_LIMIT_DEG = 60.0
+# Mechanical/electrical defaults — these are the absolute ceilings the
+# servo + servo mount can handle. Soft limits (the actual ROS-parameter
+# clamps) default to these but launches typically tighten them based on
+# cabling, body interference, etc.
+PAN_LIMIT_DEFAULT_DEG = 90.0
+TILT_LIMIT_DEFAULT_DEG = 60.0
 RANGE_DEG = 300.0  # full mechanical range mapped to 0..4095 ticks
 
 
@@ -41,17 +46,31 @@ class HeadServoNode(Node):
     def __init__(self) -> None:
         super().__init__("head_servo_node")
 
-        # Waveshare adapter is typically a CH340-based USB serial; shows up
-        # at /dev/ttyUSB0. Override per setup.
-        self.declare_parameter("port", "/dev/ttyUSB0")
+        # Waveshare adapter (WCH CH343 variant) enumerates at /dev/ttyACM*.
+        # Stable symlink /dev/homebot_head_bus is set up by the udev rule
+        # in homebot_bringup. Override port per setup.
+        self.declare_parameter("port", "/dev/homebot_head_bus")
         self.declare_parameter("baud", 1_000_000)
         self.declare_parameter("pan_id", 1)
         self.declare_parameter("tilt_id", 2)
+        # Soft limits — clamp every request to these. Tighten in the launch
+        # file when cabling/mount geometry won't tolerate the full mechanical
+        # range. The clamp is unconditional: even MCP / chat router calls
+        # get pinned to this envelope. Pan is symmetric (±pan_limit_deg);
+        # tilt is asymmetric (tilt_min_deg..tilt_max_deg) so we can permit
+        # generous upward travel while still constraining downward motion
+        # that might bind the eye-display ribbon cables.
+        self.declare_parameter("pan_limit_deg", PAN_LIMIT_DEFAULT_DEG)
+        self.declare_parameter("tilt_min_deg", -TILT_LIMIT_DEFAULT_DEG)
+        self.declare_parameter("tilt_max_deg", TILT_LIMIT_DEFAULT_DEG)
 
         port: str = self.get_parameter("port").value
         baud: int = int(self.get_parameter("baud").value)
         self._pan_id: int = int(self.get_parameter("pan_id").value)
         self._tilt_id: int = int(self.get_parameter("tilt_id").value)
+        self._pan_limit: float = float(self.get_parameter("pan_limit_deg").value)
+        self._tilt_min: float = float(self.get_parameter("tilt_min_deg").value)
+        self._tilt_max: float = float(self.get_parameter("tilt_max_deg").value)
 
         try:
             self._bus = Bus(port=port, baud=baud)
@@ -68,7 +87,9 @@ class HeadServoNode(Node):
 
         self.get_logger().info(
             f"head_servo_node ready: port={port} baud={baud} "
-            f"pan_id={self._pan_id} tilt_id={self._tilt_id}"
+            f"pan_id={self._pan_id} tilt_id={self._tilt_id} "
+            f"limits=±{self._pan_limit:.0f}° pan / "
+            f"{self._tilt_min:+.0f}°..{self._tilt_max:+.0f}° tilt"
         )
 
     def _on_request(self, msg: String) -> None:
@@ -97,18 +118,22 @@ class HeadServoNode(Node):
                 )
             elif cmd == "pan_tilt":
                 pan = max(
-                    -PAN_LIMIT_DEG,
-                    min(PAN_LIMIT_DEG, float(req.get("pan", 0.0))),
+                    -self._pan_limit,
+                    min(self._pan_limit, float(req.get("pan", 0.0))),
                 )
                 tilt = max(
-                    -TILT_LIMIT_DEG,
-                    min(TILT_LIMIT_DEG, float(req.get("tilt", 0.0))),
+                    self._tilt_min,
+                    min(self._tilt_max, float(req.get("tilt", 0.0))),
                 )
                 speed = int(req.get("speed", 1500))
                 with self._lock:
                     self._bus.write_goal_position(
                         self._pan_id, angle_to_position(pan), speed
                     )
+                    # 8 ms gap between writes — the SCS bus is half-duplex
+                    # at 1 Mbaud and back-to-back writes collide silently,
+                    # most often dropping the second servo's command.
+                    time.sleep(0.008)
                     self._bus.write_goal_position(
                         self._tilt_id, angle_to_position(tilt), speed
                     )

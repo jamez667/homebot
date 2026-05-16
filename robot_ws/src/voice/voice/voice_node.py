@@ -22,6 +22,7 @@ import io
 import json
 import os
 import queue
+import random
 import socket
 import threading
 import time
@@ -258,9 +259,111 @@ class VoiceNode(Node):
         self._stt_pub = self.create_publisher(String, "/stt/request", 10)
         self._llm_pub = self.create_publisher(String, "/llm/request", 10)
         self._tts_pub = self.create_publisher(String, "/tts/request", 10)
+        self._head_pub = self.create_publisher(String, "/head/request", 10)
         self.create_subscription(String, "/stt/response", self._on_stt, 10)
         self.create_subscription(String, "/llm/response", self._on_llm, 10)
         self.create_subscription(String, "/tts/response", self._on_tts, 10)
+
+        # Head pan tracking via ReSpeaker DOA. The XMOS XVF-3000 firmware
+        # exposes a Direction-of-Arrival angle over USB control transfers
+        # (vendor request, separate from the UAC1.0 audio stream). On
+        # wake we read DOA, map it to head pan, and turn the head toward
+        # the speaker. Front-offset is the chip-frame angle that
+        # corresponds to "directly in front of the robot" — calibrate
+        # empirically. Pan limits are enforced again at the head_servo
+        # node (defense in depth: short eye cables).
+        self.declare_parameter("enable_head_pan", True)
+        self.declare_parameter("doa_front_offset_deg", 114)
+        # ReSpeaker DOA increments clockwise in this mounting orientation,
+        # but the head_servo's positive-pan axis goes the other way. Flip.
+        self.declare_parameter("doa_pan_invert", True)
+        self.declare_parameter("head_pan_max_deg", 10.0)
+        # Asymmetric tilt limits: looking up doesn't bind the eye-display
+        # cables (they exit toward the back of the head), so we let it
+        # tilt generously up while keeping downward travel constrained.
+        # head_servo_node enforces the same envelope as a safety belt.
+        self.declare_parameter("head_tilt_max_deg", 25.0)
+        self.declare_parameter("head_tilt_min_deg", -10.0)
+        self.declare_parameter("head_speed", 1200)
+        # Default tilt-up applied on wake so the camera starts aimed at
+        # roughly head-height (user sitting in a chair, robot at desk
+        # level). Without this, the camera looks horizontally and only
+        # catches the user from the chin down — face tracker never gets
+        # a detection. Tune to your geometry; +sign = look up.
+        self.declare_parameter("head_initial_tilt_deg", 15.0)
+        self._enable_head_pan: bool = bool(gp("enable_head_pan").value)
+        self._doa_front_offset: int = int(gp("doa_front_offset_deg").value)
+        self._doa_pan_invert: bool = bool(gp("doa_pan_invert").value)
+        self._head_pan_max: float = float(gp("head_pan_max_deg").value)
+        self._head_tilt_max: float = float(gp("head_tilt_max_deg").value)
+        self._head_tilt_min: float = float(gp("head_tilt_min_deg").value)
+        self._head_speed: int = int(gp("head_speed").value)
+        self._initial_tilt: float = float(gp("head_initial_tilt_deg").value)
+        self._respeaker_dev = None  # lazy USB handle
+        self._latest_doa: Optional[int] = None  # DOA captured at last wake
+        self._current_pan: float = 0.0  # last head pose we sent
+        self._current_tilt: float = 0.0
+
+        # Face tracking: while a turn is in flight, hold /dev/video0 open
+        # and run a face detector at ~10 Hz, nudging head pan + tilt to
+        # keep the user centered in frame. DOA gets the head pointed
+        # roughly at the speaker on wake; face tracking does the fine
+        # alignment + tracks them if they move. OpenCV's SSD ResNet face
+        # detector (Caffe, ~10 MB) — works with the cv2 4.5.4 DNN already
+        # on this Jetson, no mediapipe (protobuf 3.x can't host it).
+        self.declare_parameter("enable_face_tracking", True)
+        self.declare_parameter(
+            "face_proto_path",
+            os.path.expanduser("~/models/face_ssd/deploy.prototxt"),
+        )
+        self.declare_parameter(
+            "face_weights_path",
+            os.path.expanduser(
+                "~/models/face_ssd/res10_300x300_ssd_iter_140000.caffemodel"
+            ),
+        )
+        self.declare_parameter("face_detect_threshold", 0.5)
+        # Snapshot-based tracking: open the camera briefly, grab one
+        # frame, close. Done every `face_track_interval_s` seconds.
+        # Continuous streaming triggers the JetPack-6 xHCI bandwidth bug
+        # when the ReSpeaker is on the same root hub — corrupted audio
+        # and dropped frames. Periodic brief opens avoid that.
+        self.declare_parameter("face_track_interval_s", 1.0)
+        self.declare_parameter("face_track_width", 320)
+        self.declare_parameter("face_track_height", 240)
+        # Don't move the head until the face is at least this many pixels
+        # off-centre. Stops the head twitching on detector noise.
+        self.declare_parameter("face_deadband_px", 15)
+        # Camera FOV → degrees per pixel. InnoMaker 130° claim is usually
+        # diagonal; for 640x480 the horizontal works out around 0.16°/px.
+        # Tune empirically — these can be off without breaking tracking
+        # (it just converges in more / fewer steps).
+        self.declare_parameter("face_deg_per_px_x", 0.16)
+        self.declare_parameter("face_deg_per_px_y", 0.16)
+        # Proportional gain on the pixel-offset → head-delta conversion.
+        # 0.4 means each cycle we close 40% of the remaining angular gap.
+        # Lower = more damped, higher = more chase.
+        self.declare_parameter("face_kp", 0.4)
+        self.declare_parameter("face_pan_invert", False)
+        self.declare_parameter("face_tilt_invert", False)
+        self._enable_face_tracking: bool = bool(gp("enable_face_tracking").value)
+        self._face_proto: str = gp("face_proto_path").value
+        self._face_weights: str = gp("face_weights_path").value
+        self._face_threshold: float = float(gp("face_detect_threshold").value)
+        self._face_interval: float = float(gp("face_track_interval_s").value)
+        self._face_track_w: int = int(gp("face_track_width").value)
+        self._face_track_h: int = int(gp("face_track_height").value)
+        self._face_deadband_px: int = int(gp("face_deadband_px").value)
+        self._face_dx_per_px: float = float(gp("face_deg_per_px_x").value)
+        self._face_dy_per_px: float = float(gp("face_deg_per_px_y").value)
+        self._face_kp: float = float(gp("face_kp").value)
+        self._face_pan_invert: bool = bool(gp("face_pan_invert").value)
+        self._face_tilt_invert: bool = bool(gp("face_tilt_invert").value)
+        self._face_net = None  # lazy
+        self._tracker_thread: Optional[threading.Thread] = None
+        self._tracker_stop = threading.Event()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_frame_lock = threading.Lock()
 
         # Memory: synchronous retrieve before the LLM call, fire-and-forget
         # store after the turn. Retrieval uses request-id correlation
@@ -347,6 +450,7 @@ class VoiceNode(Node):
 
         # Eyes idle, dim white — settles whatever state the previous run left.
         self._eyes("idle", "#888888")
+        self._tilt(*self._TILT_IDLE)
         self.get_logger().info("voice_node ready: say 'hey jarvis'")
 
     # --- audio + ROS callbacks ---
@@ -461,6 +565,251 @@ class VoiceNode(Node):
 
     # --- eye feedback ----------------------------------------------------
 
+    # Eye-tilt degrees per state. 0 = neutral, 25 = full droop (per the
+    # homeeyes config). Listening uses an asymmetric tilt picked per turn
+    # so the head appears to cock toward the speaker like a dog — the
+    # direction alternates so it doesn't look canned.
+    _TILT_IDLE = (5, 5)
+    _TILT_THINKING = (0, 0)  # held from listening; renderer ramps smoothly
+    _TILT_SPEAKING = (0, 0)
+    _TILT_LISTEN_AMOUNT = 14
+
+    def _pick_listening_tilt(self) -> tuple[int, int]:
+        if random.random() < 0.5:
+            return (self._TILT_LISTEN_AMOUNT, 0)
+        return (0, self._TILT_LISTEN_AMOUNT)
+
+    def _tilt(self, left: int, right: int) -> None:
+        """Fire-and-forget eye tilt update. Same async transport as colors."""
+        self._send_eye({"cmd": "tilt", "left": int(left), "right": int(right)})
+
+    # --- ReSpeaker DOA + head pan ---------------------------------------
+
+    def _ensure_respeaker(self) -> bool:
+        """Lazy-init the USB control endpoint on the ReSpeaker. Audio
+        capture (UAC1.0) uses a different interface, so this doesn't
+        conflict with the sounddevice input stream."""
+        if self._respeaker_dev is not None:
+            return True
+        try:
+            import usb.core
+
+            dev = usb.core.find(idVendor=0x2886, idProduct=0x0018)
+        except Exception as e:
+            self.get_logger().warn(f"DOA: pyusb find failed: {e}")
+            return False
+        if dev is None:
+            self.get_logger().warn("DOA: ReSpeaker not found on USB")
+            return False
+        self._respeaker_dev = dev
+        return True
+
+    def _read_doa(self) -> Optional[int]:
+        """Return current DOA in degrees (0-359), or None on failure.
+        XMOS firmware parameter 21 (DOAANGLE), int, read-only."""
+        if not self._ensure_respeaker():
+            return None
+        try:
+            import usb.util
+
+            cmd = 0x80 | 0x40 | 0  # read | int-type | offset 0
+            data = self._respeaker_dev.ctrl_transfer(
+                usb.util.CTRL_IN
+                | usb.util.CTRL_TYPE_VENDOR
+                | usb.util.CTRL_RECIPIENT_DEVICE,
+                0,
+                cmd,
+                21,
+                8,
+                1000,
+            )
+            return int.from_bytes(bytes(data[:4]), "little", signed=True)
+        except Exception as e:
+            self.get_logger().warn(f"DOA read failed: {e}")
+            return None
+
+    def _doa_to_pan(self, doa: int) -> float:
+        """Map ReSpeaker DOA (0-359) → head pan deg in robot frame,
+        clamped to ±head_pan_max_deg. Front of robot = pan 0."""
+        rel = (doa - self._doa_front_offset + 540) % 360 - 180
+        if self._doa_pan_invert:
+            rel = -rel
+        return max(-self._head_pan_max, min(self._head_pan_max, rel))
+
+    def _head(self, pan: float, tilt: float = 0.0) -> None:
+        """Fire-and-forget head pan/tilt. head_servo_node clamps its own
+        limits too, so a wrong calibration can't yank the eye cables.
+        Tracks the last sent pose so the face-tracker can apply
+        incremental deltas off it."""
+        pan = max(-self._head_pan_max, min(self._head_pan_max, pan))
+        tilt = max(self._head_tilt_min, min(self._head_tilt_max, tilt))
+        self._current_pan = pan
+        self._current_tilt = tilt
+        if not self._enable_head_pan:
+            return
+        msg = String()
+        msg.data = json.dumps(
+            {
+                "cmd": "pan_tilt",
+                "pan": float(pan),
+                "tilt": float(tilt),
+                "speed": int(self._head_speed),
+            }
+        )
+        self._head_pub.publish(msg)
+
+    # --- face tracking --------------------------------------------------
+
+    def _load_face_detector(self) -> bool:
+        """Lazy-load the SSD ResNet face detector. Returns True on success."""
+        if self._face_net is not None:
+            return True
+        if not os.path.isfile(self._face_proto) or not os.path.isfile(
+            self._face_weights
+        ):
+            self.get_logger().warn(
+                "face tracking disabled: model files missing "
+                f"({self._face_proto}, {self._face_weights})"
+            )
+            return False
+        try:
+            self._face_net = cv2.dnn.readNetFromCaffe(
+                self._face_proto, self._face_weights
+            )
+            return True
+        except Exception as e:
+            self.get_logger().warn(f"face detector load failed: {e}")
+            return False
+
+    def _start_face_tracking(self) -> None:
+        if not self._enable_face_tracking:
+            return
+        if self._tracker_thread is not None and self._tracker_thread.is_alive():
+            return  # already running
+        if not self._load_face_detector():
+            return
+        self._tracker_stop.clear()
+        self._tracker_thread = threading.Thread(
+            target=self._face_tracking_loop,
+            name="face-tracker",
+            daemon=True,
+        )
+        self._tracker_thread.start()
+
+    def _stop_face_tracking(self) -> None:
+        if self._tracker_thread is None:
+            return
+        self._tracker_stop.set()
+        self._tracker_thread.join(timeout=2.0)
+        self._tracker_thread = None
+
+    def _face_tracking_loop(self) -> None:
+        """Periodic snapshot tracker: every face_track_interval_s open
+        the camera briefly, grab one low-res frame, detect, close.
+
+        Why not continuous: the camera and ReSpeaker share a USB 2.0
+        root hub. Continuous MJPG streaming corrupts ReSpeaker audio
+        packets (Parakeet starts hallucinating). Brief opens avoid the
+        bandwidth contention because the camera's altsetting-1 isn't
+        held — kernel reclaims the bandwidth between cycles.
+        """
+        while not self._tracker_stop.is_set():
+            t0 = time.monotonic()
+            frame = self._grab_tracking_frame()
+            if frame is not None:
+                with self._latest_frame_lock:
+                    self._latest_frame = frame
+                self._process_face_frame(frame)
+            # Wait the rest of the interval, but poll the stop event
+            # every 100 ms so shutdown is snappy.
+            remaining = self._face_interval - (time.monotonic() - t0)
+            while remaining > 0 and not self._tracker_stop.is_set():
+                step = min(0.1, remaining)
+                time.sleep(step)
+                remaining -= step
+        with self._latest_frame_lock:
+            self._latest_frame = None
+
+    def _grab_tracking_frame(self):
+        """Open /dev/video0 long enough for one usable frame, then close.
+        Returns BGR numpy frame (post-rotate if configured), or None on
+        failure. Held under the vision camera lock so a vision-route
+        snapshot won't race with us."""
+        with self._vision_camera_lock:
+            cap = cv2.VideoCapture(self._vision_device, cv2.CAP_V4L2)
+            if not cap.isOpened():
+                return None
+            try:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._face_track_w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._face_track_h)
+                # Drop the first 2 frames — UVC takes that long to deliver
+                # a valid one after open. More than that and we're back
+                # to streaming territory.
+                for _ in range(2):
+                    cap.read()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    return None
+                if self._vision_rotate:
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
+                return frame
+            finally:
+                cap.release()
+
+    def _process_face_frame(self, frame) -> None:
+        """Run detection on one frame and, if a face is found, send the
+        head a small pan/tilt nudge toward centering it. Throttled logs
+        so we can see what the tracker is doing without spamming output
+        at 10 Hz."""
+        h, w = frame.shape[:2]
+        blob = cv2.dnn.blobFromImage(
+            cv2.resize(frame, (300, 300)),
+            1.0,
+            (300, 300),
+            (104.0, 177.0, 123.0),
+        )
+        self._face_net.setInput(blob)
+        dets = self._face_net.forward()
+        best = None
+        best_c = self._face_threshold
+        for i in range(dets.shape[2]):
+            c = float(dets[0, 0, i, 2])
+            if c < best_c:
+                continue
+            best_c = c
+            best = dets[0, 0, i, 3:7]
+
+        # Snapshot tracker fires once per face_track_interval_s; log
+        # every cycle since the cadence is already low.
+        log_now = True
+
+        if best is None:
+            if log_now:
+                self.get_logger().info("face: no detection")
+            return
+        x1, y1, x2, y2 = (best * [w, h, w, h]).astype(int)
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        dx_px = cx - w / 2
+        dy_px = cy - h / 2
+        if log_now:
+            self.get_logger().info(
+                f"face: conf={best_c:.2f} center=({cx:.0f},{cy:.0f}) "
+                f"offset=({dx_px:+.0f},{dy_px:+.0f})px "
+                f"head=({self._current_pan:+.1f},{self._current_tilt:+.1f})"
+            )
+        if abs(dx_px) < self._face_deadband_px and abs(dy_px) < self._face_deadband_px:
+            return
+        dx_deg = dx_px * self._face_dx_per_px
+        dy_deg = dy_px * self._face_dy_per_px
+        if self._face_pan_invert:
+            dx_deg = -dx_deg
+        if self._face_tilt_invert:
+            dy_deg = -dy_deg
+        new_pan = self._current_pan + self._face_kp * dx_deg
+        new_tilt = self._current_tilt - self._face_kp * dy_deg
+        self._head(new_pan, new_tilt)
+
     def _eyes(self, state: Optional[str] = None, color: Optional[str] = None) -> None:
         """Fire-and-forget homeeyes commands. Async so a slow mDNS lookup
         doesn't stall a state transition. Either argument may be None."""
@@ -531,8 +880,32 @@ class VoiceNode(Node):
     def _handle_wake(self) -> None:
         t_wake = time.monotonic()
         # Visual ack the instant we hear the wake word — cyan + listening
-        # animation. This is the single biggest "responsiveness" win.
+        # animation. Read DOA off the ReSpeaker so we can both turn the
+        # head toward the speaker and pick the eye-tilt direction to
+        # match (instead of random). DOA latch is good for ~200 ms so
+        # the wake-time reading is the speaker who said "hey jarvis".
+        doa = self._read_doa() if self._enable_head_pan else None
+        if doa is not None:
+            pan = self._doa_to_pan(doa)
+            self.get_logger().info(
+                f"DOA={doa}° → pan={pan:.1f}°, initial tilt={self._initial_tilt:+.1f}°"
+            )
+            # Look up to face-height so the camera has a fighting chance
+            # of catching the user's face on the first frame.
+            self._head(pan, self._initial_tilt)
+            listen_tilt = (
+                (self._TILT_LISTEN_AMOUNT, 0) if pan >= 0
+                else (0, self._TILT_LISTEN_AMOUNT)
+            )
+        else:
+            listen_tilt = self._pick_listening_tilt()
+        self._latest_doa = doa  # stash for the memory store at turn end
         self._eyes("listening", "#00aaff")
+        self._tilt(*listen_tilt)
+        # Start continuous face tracking — refines DOA's coarse pan with
+        # the camera and keeps the head locked on the user as they move
+        # through the conversation. Stops in _return_to_idle.
+        self._start_face_tracking()
         self._set_state(STATE_CAPTURE)
         # NOTE: we deliberately do NOT drain the audio queue here. Draining
         # discards the ~600–800 ms of frames buffered behind openWakeWord's
@@ -578,8 +951,10 @@ class VoiceNode(Node):
         self._set_state(STATE_SPEAK)
         t_llm_start = time.monotonic()
         route = "vision" if self._is_vision_request(text) else "llm"
-        # Purple while looking, green while just talking.
+        # Purple while looking, green while just talking. Level the head
+        # out — done listening, now it's our turn to talk.
         self._eyes("speaking", "#aa44ff" if route == "vision" else "#22cc44")
+        self._tilt(*self._TILT_SPEAKING)
         if route == "vision":
             reply, first_tts_at = self._handle_vision_turn(text, system_prompt)
         elif self._stream_llm:
@@ -621,6 +996,13 @@ class VoiceNode(Node):
     def _return_to_idle(self) -> None:
         self._set_state(STATE_IDLE)
         self._eyes("idle", "#888888")
+        # Slight sleepy droop while waiting for the next wake — gives the
+        # robot a relaxed-at-rest look instead of staring straight ahead.
+        self._tilt(*self._TILT_IDLE)
+        # Stop face tracking BEFORE recentering so the tracker doesn't
+        # immediately undo the recenter on its last cycle.
+        self._stop_face_tracking()
+        self._head(0.0, 0.0)
         self._drain_queue()
         self._preroll.clear()
         self._ww.reset()
@@ -938,12 +1320,22 @@ class VoiceNode(Node):
             return f"Gemini client init failed: {e}"
 
     def _snapshot(self) -> Optional[bytes]:
-        """Open /dev/video0 with cv2 V4L2, grab one frame, return JPEG bytes.
+        """Return a JPEG of the current camera frame.
 
-        Held under a lock because cv2.VideoCapture can't share /dev/video0
-        with itself (and we don't want overlapping turns to fight). Returns
-        None if anything went wrong; caller speaks an apology in that case.
+        Prefers the face-tracker's most recent BGR frame (the tracker
+        already owns /dev/video0 during a turn). Falls back to opening
+        the camera ourselves if the tracker isn't running. Returns None
+        on failure; caller speaks an apology in that case.
         """
+        # Tracker has a fresh frame already?
+        with self._latest_frame_lock:
+            cached = None if self._latest_frame is None else self._latest_frame.copy()
+        if cached is not None:
+            ok, encoded = cv2.imencode(
+                ".jpg", cached, [int(cv2.IMWRITE_JPEG_QUALITY), self._vision_jpeg_q]
+            )
+            return encoded.tobytes() if ok else None
+
         with self._vision_camera_lock:
             cap = cv2.VideoCapture(self._vision_device, cv2.CAP_V4L2)
             if not cap.isOpened():
