@@ -1,9 +1,10 @@
-"""STT service node — wraps faster-whisper.
+"""STT service node — POSTs WAVs to a local whisper.cpp HTTP server.
 
 Subscribes to /stt/request (std_msgs/String, JSON-encoded) and publishes
-the transcript on /stt/response. The audio source is a path to a WAV
-file on disk; a future mic-capture node will write captured utterances
-to /tmp/stt-input/ and post their paths here.
+the transcript on /stt/response. A `whisper-server` (whisper.cpp built
+with GGML_CUDA=1) is expected to be running at `server_url`, with the
+model already loaded into VRAM. This is what makes per-call latency
+~200 ms instead of the ~1.5 s the CPU faster-whisper hit on this Jetson.
 
     request:  {"audio_path": "/path/to.wav", "language": "en" (optional)}
     response: {"ok": true, "text": "...", "language": "...",
@@ -16,83 +17,99 @@ from __future__ import annotations
 import json
 import os
 import time
+import wave
 
 import rclpy
+import requests
 from rclpy.node import Node
 from std_msgs.msg import String
 
-from faster_whisper import WhisperModel
+# Whisper's own filler when it sees silence. Treat as empty transcript.
+_BLANK_MARKERS = ("[BLANK_AUDIO]", "(blank_audio)", "[BLANK]", "")
 
 
 class STTServiceNode(Node):
     def __init__(self) -> None:
         super().__init__("stt_service_node")
 
-        self.declare_parameter("model_size", "base.en")
-        self.declare_parameter("device", "cpu")
-        self.declare_parameter("compute_type", "int8")
+        self.declare_parameter("server_url", "http://127.0.0.1:8786/inference")
         self.declare_parameter("default_language", "en")
-        self.declare_parameter("beam_size", 5)
+        self.declare_parameter("request_timeout_s", 15.0)
+        self.declare_parameter("temperature", 0.0)
 
-        size: str = self.get_parameter("model_size").value
-        device: str = self.get_parameter("device").value
-        compute_type: str = self.get_parameter("compute_type").value
+        self._url: str = self.get_parameter("server_url").value
         self._default_language: str = self.get_parameter("default_language").value
-        self._beam_size: int = int(self.get_parameter("beam_size").value)
+        self._timeout: float = float(self.get_parameter("request_timeout_s").value)
+        self._temperature: float = float(self.get_parameter("temperature").value)
 
-        self.get_logger().info(
-            f"loading whisper: {size} on {device} ({compute_type})"
-        )
-        t0 = time.monotonic()
-        self._model = WhisperModel(size, device=device, compute_type=compute_type)
-        self.get_logger().info(
-            f"whisper loaded in {(time.monotonic() - t0) * 1000:.0f} ms"
-        )
+        self._session = requests.Session()
 
         self._pub = self.create_publisher(String, "/stt/response", 10)
         self._sub = self.create_subscription(
             String, "/stt/request", self._on_request, 10
         )
-        self.get_logger().info("stt_service_node ready")
+        self.get_logger().info(
+            f"stt_service_node ready: server={self._url}, lang={self._default_language}"
+        )
 
     def _on_request(self, msg: String) -> None:
         try:
             req = json.loads(msg.data)
         except json.JSONDecodeError as e:
-            self._publish_error(f"invalid request JSON: {e}")
-            return
+            return self._publish_error(f"invalid request JSON: {e}")
         if not isinstance(req, dict) or "audio_path" not in req:
-            self._publish_error(
+            return self._publish_error(
                 "request must be a JSON object with an 'audio_path' field"
             )
-            return
 
         path = req["audio_path"]
         if not isinstance(path, str) or not os.path.isfile(path):
-            self._publish_error(f"audio_path not found: {path!r}")
-            return
+            return self._publish_error(f"audio_path not found: {path!r}")
 
         language = req.get("language", self._default_language)
 
         self.get_logger().info(f"transcribe: {path}")
         try:
-            t0 = time.monotonic()
-            segments, info = self._model.transcribe(
-                path, language=language, beam_size=self._beam_size
-            )
-            text = "".join(s.text for s in segments).strip()
-            transcribe_ms = (time.monotonic() - t0) * 1000.0
+            audio_ms = _wav_duration_ms(path)
         except Exception as e:
-            self._publish_error(f"transcribe failed: {e}")
-            return
+            return self._publish_error(f"bad WAV: {e}")
+
+        try:
+            t0 = time.monotonic()
+            with open(path, "rb") as f:
+                resp = self._session.post(
+                    self._url,
+                    files={"file": (os.path.basename(path), f, "audio/wav")},
+                    data={
+                        "temperature": str(self._temperature),
+                        "language": language,
+                        "response_format": "json",
+                    },
+                    timeout=self._timeout,
+                )
+            transcribe_ms = int((time.monotonic() - t0) * 1000)
+        except requests.RequestException as e:
+            return self._publish_error(f"whisper-server unreachable: {e}")
+
+        if resp.status_code != 200:
+            return self._publish_error(
+                f"whisper-server {resp.status_code}: {resp.text[:200]}"
+            )
+        try:
+            text = resp.json().get("text", "").strip()
+        except ValueError:
+            text = resp.text.strip()
+
+        if text in _BLANK_MARKERS:
+            text = ""
 
         self._publish(
             {
                 "ok": True,
                 "text": text,
-                "language": info.language,
-                "audio_duration_ms": int(info.duration * 1000),
-                "transcribe_ms": int(transcribe_ms),
+                "language": language,
+                "audio_duration_ms": audio_ms,
+                "transcribe_ms": transcribe_ms,
             }
         )
 
@@ -109,6 +126,11 @@ class STTServiceNode(Node):
     def _publish_error(self, message: str) -> None:
         self.get_logger().warn(message)
         self._publish({"ok": False, "error": message})
+
+
+def _wav_duration_ms(path: str) -> int:
+    with wave.open(path, "rb") as wf:
+        return int(wf.getnframes() / wf.getframerate() * 1000)
 
 
 def main(args: list[str] | None = None) -> None:

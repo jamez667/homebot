@@ -1,14 +1,23 @@
-"""Plays /tts/response WAVs through the I2S speaker via `aplay`.
+"""Plays /tts/response WAVs through the I2S speaker via a persistent
+`aplay` stream.
 
 Subscribes to /tts/response (std_msgs/String JSON, as published by
 voice/tts_service_node). For each successful reply, looks at the
-`audio_path` field and runs `aplay -D <device> <path>` in a worker
-thread so back-to-back utterances queue rather than overlap.
+`audio_path` field, reads the WAV (24 kHz mono S16 from Kokoro), and
+writes its raw samples into a single long-lived `aplay` subprocess
+that runs continuously and fills idle gaps with silence.
+
+Why one long-lived `aplay` instead of `aplay <file>` per utterance:
+the MAX98357A's clock-detect circuit mutes the speaker when I2S BCLK
+stops and unmutes when it resumes. Each open/close therefore produces
+a startup/shutdown pop. Keeping a single stream open with a constant
+flow of samples (silence between utterances, speech during them)
+keeps BCLK alive and eliminates the per-utterance pop pair.
 
 Defaults assume MAX98357A I2S audio on the Jetson Orin Nano (see
-memory/jetson_i2s_audio_setup.md): card 1 = APE, device 0 = ADMAIF1,
-routed by amixer to I2S2. `plughw:1,0` so any sample rate is
-auto-resampled to the I2S2 hardware clock (48 kHz).
+memory/jetson_i2s_audio_setup.md): card APE, device 0 = ADMAIF1,
+routed by amixer to I2S2. `plughw:APE,0` is by card name so USB-audio
+hotplug can't shuffle us onto HDMI.
 """
 
 from __future__ import annotations
@@ -18,20 +27,52 @@ import os
 import queue
 import subprocess
 import threading
+import wave
 
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
+
+# Kokoro emits 24 kHz mono S16. plughw resamples to the I2S2 48 kHz
+# hardware clock for us.
+_SR = 24000
+_CHANNELS = 1
+_SAMPLE_WIDTH = 2  # bytes per sample
+# 20 ms of silence at a time when idle: small enough that a new
+# utterance starts within a frame, big enough that we don't spin.
+_SILENCE_FRAMES = _SR // 50
+_SILENCE_BYTES = b"\x00" * (_SILENCE_FRAMES * _CHANNELS * _SAMPLE_WIDTH)
 
 
 class PlayerNode(Node):
     def __init__(self) -> None:
         super().__init__("audio_player_node")
 
-        self.declare_parameter("alsa_device", "plughw:1,0")
+        self.declare_parameter("alsa_device", "plughw:APE,0")
         self.declare_parameter("aplay_binary", "aplay")
         self._device: str = self.get_parameter("alsa_device").value
         self._aplay: str = self.get_parameter("aplay_binary").value
+
+        # one open subprocess for the whole node lifetime
+        self._proc = subprocess.Popen(
+            [
+                self._aplay,
+                "-q",
+                "-D",
+                self._device,
+                "-t",
+                "raw",
+                "-f",
+                "S16_LE",
+                "-r",
+                str(_SR),
+                "-c",
+                str(_CHANNELS),
+            ],
+            stdin=subprocess.PIPE,
+        )
+        if self._proc.stdin is None:
+            raise RuntimeError("aplay did not expose stdin pipe")
 
         self._queue: queue.Queue[str] = queue.Queue()
         self._stop = threading.Event()
@@ -43,7 +84,8 @@ class PlayerNode(Node):
         self.create_subscription(String, "/tts/response", self._on_tts, 10)
 
         self.get_logger().info(
-            f"audio_player_node ready: device={self._device}"
+            f"audio_player_node ready: device={self._device} "
+            f"(persistent stream, {_SR} Hz mono)"
         )
 
     def _on_tts(self, msg: String) -> None:
@@ -58,34 +100,60 @@ class PlayerNode(Node):
             self.get_logger().warn(f"tts response missing/invalid audio_path: {path!r}")
             return
         self._queue.put(path)
-        self.get_logger().debug(f"queued: {path}")
 
     def _play_loop(self) -> None:
+        assert self._proc.stdin is not None
         while not self._stop.is_set():
             try:
-                path = self._queue.get(timeout=0.5)
+                path = self._queue.get_nowait()
             except queue.Empty:
+                # Idle: keep BCLK alive with a frame of silence. Pipe write
+                # blocks once aplay's buffer fills, so this naturally
+                # tracks playback rate.
+                try:
+                    self._proc.stdin.write(_SILENCE_BYTES)
+                    self._proc.stdin.flush()
+                except BrokenPipeError:
+                    self.get_logger().error("aplay pipe broken; exiting play loop")
+                    return
                 continue
+
             self.get_logger().info(f"playing: {os.path.basename(path)}")
             try:
-                # Quiet: no progress bar / banner. Block until done so the
-                # next queued utterance plays sequentially.
-                subprocess.run(
-                    [self._aplay, "-q", "-D", self._device, path],
-                    check=False,
-                    timeout=120,
-                )
-            except FileNotFoundError:
-                self.get_logger().error(
-                    f"`{self._aplay}` not on PATH; install alsa-utils"
-                )
-            except subprocess.TimeoutExpired:
-                self.get_logger().warn("aplay timed out")
+                self._stream_wav(path)
             except Exception as e:
-                self.get_logger().warn(f"aplay error: {e}")
+                self.get_logger().warn(f"play failed for {path}: {e}")
+
+    def _stream_wav(self, path: str) -> None:
+        """Read a 24 kHz mono S16 WAV and write its frames into the stream."""
+        assert self._proc.stdin is not None
+        with wave.open(path, "rb") as wf:
+            if wf.getframerate() != _SR or wf.getnchannels() != _CHANNELS or wf.getsampwidth() != _SAMPLE_WIDTH:
+                self.get_logger().warn(
+                    f"unexpected WAV format ({wf.getnchannels()}ch "
+                    f"{wf.getsampwidth() * 8}-bit @{wf.getframerate()}Hz); "
+                    f"resampling not implemented, skipping {path}"
+                )
+                return
+            while not self._stop.is_set():
+                frames = wf.readframes(_SILENCE_FRAMES)
+                if not frames:
+                    return
+                self._proc.stdin.write(frames)
+                self._proc.stdin.flush()
 
     def destroy_node(self) -> bool:
         self._stop.set()
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+        except Exception:
+            pass
         return super().destroy_node()
 
 
