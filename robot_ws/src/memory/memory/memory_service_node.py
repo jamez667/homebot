@@ -235,7 +235,13 @@ class MemoryServiceNode(Node):
         # Cosine threshold above which a candidate is treated as a match
         # rather than a new person. ArcFace cosines are typically ~0.6+
         # for same-identity, < 0.4 for different. Voice ECAPA is similar.
-        self.declare_parameter("face_match_threshold", 0.45)
+        # Face is the noisier modality (lighting, angle, partial frame),
+        # so its individual threshold is lower. The real defence against
+        # false positives is the agreement requirement in
+        # _match_speaker — both modalities must point to the same
+        # person, so a noisy face match is acceptable when the voice
+        # corroborates it strongly.
+        self.declare_parameter("face_match_threshold", 0.40)
         self.declare_parameter("voice_match_threshold", 0.55)
         # Max embeddings stored per person per modality. Bounded so we
         # don't grow forever — old ones get pruned (LRU by created_at).
@@ -497,17 +503,22 @@ class MemoryServiceNode(Node):
             self.get_logger().warn(f"store: db insert failed: {e}")
             return
 
-        # Passive enrollment: if the user introduced themselves ("My name
-        # is X", "This is Y") AND we don't already know who they are AND
-        # we captured at least one identity embedding, create a person
-        # and back-tag this episode with the new id. Future turns from
-        # the same person will match against this enrollment.
-        if speaker_id is None and (face_emb is not None or voice_emb is not None):
+        # Authoritative introduction: a user saying "My name is X" or
+        # "This is Y" overrides any face/voice match. The intro is a
+        # clear signal — wrong matches (different people with similar
+        # faces) get corrected here, and re-introducing a known person
+        # just strengthens their stored embeddings.
+        if face_emb is not None or voice_emb is not None:
             m = _INTRO_RE.search(user_text)
             if m:
                 name = m.group(1)
                 try:
                     pid = self.enroll_person(name, face_emb, voice_emb)
+                    if speaker_id is not None and pid != speaker_id:
+                        self.get_logger().info(
+                            f"identity: intro '{name}' overrides matched "
+                            f"speaker #{speaker_id} → #{pid}"
+                        )
                     with self._db_lock:
                         self._db.execute(
                             "UPDATE episodes SET speaker_id = ? WHERE id = ?",
@@ -518,7 +529,7 @@ class MemoryServiceNode(Node):
                         f"enrolled '{name}' from episode #{rowid}"
                     )
                 except Exception as e:
-                    self.get_logger().warn(f"passive enroll failed: {e}")
+                    self.get_logger().warn(f"intro enroll failed: {e}")
 
         # Fire-and-forget extractor. Returns immediately; the worker
         # thread does the LLM call + upsert without blocking the
@@ -767,26 +778,43 @@ class MemoryServiceNode(Node):
         face_emb: Optional[np.ndarray],
         voice_emb: Optional[np.ndarray],
     ) -> Optional[int]:
-        """Find the best-matching enrolled person across both modalities.
-        Each modality picks its own nearest neighbor; we accept the one
-        with the higher cosine if it clears its modality's threshold."""
-        candidates: list[tuple[float, int, str]] = []  # (cos, person_id, modality)
-        if face_emb is not None:
-            best = self._nearest_person("vec_faces", "face_embeddings", face_emb)
-            if best is not None and best[0] >= self._face_match_threshold:
-                candidates.append((best[0], best[1], "face"))
-        if voice_emb is not None:
-            best = self._nearest_person("vec_voices", "voice_embeddings", voice_emb)
-            if best is not None and best[0] >= self._voice_match_threshold:
-                candidates.append((best[0], best[1], "voice"))
-        if not candidates:
+        """Strict identity match: BOTH modalities must be present, both
+        must clear their respective thresholds, and both must agree on
+        the same person. Single-modality matches are intentionally
+        rejected — false positives (tagging the wrong person) are far
+        worse than tagging an episode as unknown and learning later.
+        Disagreement between modalities is also rejected."""
+        if face_emb is None or voice_emb is None:
             return None
-        candidates.sort(reverse=True)
-        cos, pid, modality = candidates[0]
-        self.get_logger().info(
-            f"identity: matched person #{pid} via {modality} (cos={cos:.2f})"
+        face_best = self._nearest_person("vec_faces", "face_embeddings", face_emb)
+        voice_best = self._nearest_person(
+            "vec_voices", "voice_embeddings", voice_emb
         )
-        return pid
+        if face_best is None or voice_best is None:
+            return None
+        f_cos, f_pid = face_best
+        v_cos, v_pid = voice_best
+        if f_pid != v_pid:
+            self.get_logger().info(
+                f"identity: disagreement — face says #{f_pid} (cos={f_cos:.2f}), "
+                f"voice says #{v_pid} (cos={v_cos:.2f}); treating as unknown"
+            )
+            return None
+        if (
+            f_cos < self._face_match_threshold
+            or v_cos < self._voice_match_threshold
+        ):
+            self.get_logger().info(
+                f"identity: both modalities point at #{f_pid} but below "
+                f"threshold (face={f_cos:.2f} ≥ {self._face_match_threshold}, "
+                f"voice={v_cos:.2f} ≥ {self._voice_match_threshold}); unknown"
+            )
+            return None
+        self.get_logger().info(
+            f"identity: matched person #{f_pid} "
+            f"(face={f_cos:.2f}, voice={v_cos:.2f})"
+        )
+        return f_pid
 
     def _nearest_person(
         self,

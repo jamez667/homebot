@@ -93,7 +93,7 @@ def generate_launch_description() -> LaunchDescription:
                 # this env var (see kokoro_onnx/__init__.py:46) and defaults
                 # to CPUExecutionProvider otherwise.
                 additional_env={"ONNX_PROVIDER": "CUDAExecutionProvider"},
-                parameters=[{"default_voice": "bm_george"}],
+                parameters=[{"default_voice": "bf_isabella"}],
                 condition=IfCondition(LaunchConfiguration("voice")),
             ),
             # stt_service_node now runs Parakeet TDT 0.6B v2 in-process via
