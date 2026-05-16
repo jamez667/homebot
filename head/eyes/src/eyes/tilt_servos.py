@@ -18,6 +18,7 @@ risky).
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -72,6 +73,18 @@ class _SysfsPWMChannel:
             pass
 
 
+def _step_toward(current: float, target: float, max_step: float) -> float:
+    """Move `current` toward `target` by at most `max_step` (always positive)."""
+    if max_step <= 0:
+        return current
+    delta = target - current
+    if delta > max_step:
+        return current + max_step
+    if delta < -max_step:
+        return current - max_step
+    return target
+
+
 def _deg_to_pulse_s(deg: float, neutral_s: float, full_droop_s: float) -> float:
     """Map 0..MAX tilt angle to a pulse width in seconds for one eye.
 
@@ -87,7 +100,14 @@ def _deg_to_pulse_s(deg: float, neutral_s: float, full_droop_s: float) -> float:
 
 
 class EyeTiltServos:
-    """Two hardware-PWM servo channels, written each render frame."""
+    """Two hardware-PWM servo channels, written each render frame.
+
+    Maintains a software-slewed *current* angle that walks toward the
+    *target* passed to update() at most config.EYE_TILT_MAX_RATE_DEG_PER_S.
+    The renderer calls update() ~30x/s so the slew is smooth at any
+    achievable rate. Without this cap the servo slams to position in
+    ~150 ms, which reads as a twitch instead of a gesture.
+    """
 
     def __init__(self) -> None:
         self._left: Optional[_SysfsPWMChannel] = None
@@ -102,6 +122,11 @@ class EyeTiltServos:
             self._left = None
             self._right = None
 
+        # Slew state.
+        self._cur_left: float = 0.0
+        self._cur_right: float = 0.0
+        self._last_t: Optional[float] = None
+
     @property
     def available(self) -> bool:
         return self._left is not None and self._right is not None
@@ -109,13 +134,26 @@ class EyeTiltServos:
     def update(self, left_deg: float, right_deg: float) -> None:
         if not self.available:
             return
+        now = time.monotonic()
+        if self._last_t is None:
+            # First call after init — snap to the requested target so we
+            # don't slew up from a phantom (0, 0) on the very first frame.
+            self._cur_left = left_deg
+            self._cur_right = right_deg
+        else:
+            dt = now - self._last_t
+            max_step = config.EYE_TILT_MAX_RATE_DEG_PER_S * max(0.0, dt)
+            self._cur_left = _step_toward(self._cur_left, left_deg, max_step)
+            self._cur_right = _step_toward(self._cur_right, right_deg, max_step)
+        self._last_t = now
+
         self._left.set_pulse_seconds(_deg_to_pulse_s(
-            left_deg,
+            self._cur_left,
             config.EYE_LEFT_TILT_NEUTRAL_PULSE_S,
             config.EYE_LEFT_TILT_FULL_DROOP_PULSE_S,
         ))
         self._right.set_pulse_seconds(_deg_to_pulse_s(
-            right_deg,
+            self._cur_right,
             config.EYE_RIGHT_TILT_NEUTRAL_PULSE_S,
             config.EYE_RIGHT_TILT_FULL_DROOP_PULSE_S,
         ))

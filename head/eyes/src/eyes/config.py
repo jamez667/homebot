@@ -43,6 +43,12 @@ EYE_RIGHT_TILT_PIN: int = 13
 EYE_TILT_MAX_DEG: float = 25.0  # full droop
 EYE_TILT_MIN_DEG: float = 0.0   # neutral
 
+# Software slew limit applied in EyeTiltServos.update(). The DS-S007M
+# slams at ~300 deg/s if you let it; capping at 30 deg/s makes the
+# motion read as a deliberate gesture instead of a twitch. Raise for
+# snappier reactions, lower for sleepier ones.
+EYE_TILT_MAX_RATE_DEG_PER_S: float = 30.0
+
 # Pulse widths driving the servos. Per-eye because (a) the two servos are
 # mounted opposite-handed, so the right eye's droop direction is the
 # inverted pulse direction, and (b) the mechanical zero of each linkage
