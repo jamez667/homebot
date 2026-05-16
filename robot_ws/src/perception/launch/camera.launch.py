@@ -27,9 +27,17 @@ def generate_launch_description() -> LaunchDescription:
                     {
                         "video_device": "/dev/video0",
                         "pixel_format": "mjpeg2rgb",
-                        "image_width": 1280,
-                        "image_height": 720,
-                        "framerate": 15.0,
+                        # 640x480 @ 10 fps. We were at 1280x720 @ 15 fps but
+                        # the camera's isochronous bandwidth request was big
+                        # enough to push the Jetson USB 2.0 root over the
+                        # limit and crash the xHCI controller — see
+                        # 'usb 1-2.3: Not enough bandwidth for altsetting 0'
+                        # in the kernel log. 640x480 @ 10 cuts the request
+                        # by ~4x. Moving to a USB 3.0 port is the proper
+                        # fix; this is the cheap software safety net.
+                        "image_width": 640,
+                        "image_height": 480,
+                        "framerate": 10.0,
                         "camera_name": "head_camera",
                         "camera_frame_id": "head_camera_link",
                         "auto_exposure": 3,  # auto
