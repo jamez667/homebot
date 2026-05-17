@@ -392,10 +392,12 @@ class VoiceNode(Node):
         # intent filter decides whether to actually respond or just
         # store the episode as overheard context. Nothing leaves the
         # device unless the filter trips.
-        # Opt-in: when on, a chatty room (TV, podcast, kids) generates
-        # a steady stream of overheard captures. Useful but loud — flip
-        # on per-launch via `enable_wakeless:=true` once tuned.
-        self.declare_parameter("enable_wakeless", False)
+        # On by default. Everything in the wakeless pipeline runs
+        # on-device (Parakeet on CUDA, bge-small CPU embedder, regex
+        # filter, sqlite) so an overheard capture is essentially free
+        # — no cloud cost. Gemini is only called when the filter
+        # promotes the utterance to "addressed".
+        self.declare_parameter("enable_wakeless", True)
         # How many ms of speech in the IDLE worker before we treat it as
         # an utterance to capture. 400 ms is "they really started talking"
         # — short bursts (a cough, one syllable) shouldn't fire.
