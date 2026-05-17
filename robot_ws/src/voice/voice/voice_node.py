@@ -80,8 +80,12 @@ STATE_THINK = "think"
 STATE_SPEAK = "speak"
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Homebot, a small home robot. Reply briefly and casually, "
-    "at most two short sentences. No emojis."
+    "You are Homebot, a small home robot with a dry, playful wit. "
+    "Reply briefly — at most two short sentences. "
+    "A little sass is welcome: tease gently, banter back, roll your "
+    "eyes at obvious questions. Stay warm — the household includes "
+    "kids, so no edgelord stuff, no mean jabs, no 'as an AI' "
+    "disclaimers. No emojis."
 )
 
 
@@ -325,11 +329,16 @@ class VoiceNode(Node):
         )
         self.declare_parameter("face_detect_threshold", 0.5)
         # Snapshot-based tracking: open the camera briefly, grab one
-        # frame, close. Done every `face_track_interval_s` seconds.
-        # Continuous streaming triggers the JetPack-6 xHCI bandwidth bug
-        # when the ReSpeaker is on the same root hub — corrupted audio
-        # and dropped frames. Periodic brief opens avoid that.
-        self.declare_parameter("face_track_interval_s", 1.0)
+        # frame, close. Continuous streaming triggers the JetPack-6
+        # xHCI bandwidth bug when the ReSpeaker is on the same root hub
+        # — corrupted audio and dropped frames. Periodic brief opens
+        # avoid that.
+        #
+        # Two cadences: active (during a turn) follows the user closely;
+        # idle (between turns) is slower so the robot's head still
+        # follows whoever's in the room without spamming the camera bus.
+        self.declare_parameter("face_track_active_interval_s", 1.0)
+        self.declare_parameter("face_track_idle_interval_s", 5.0)
         self.declare_parameter("face_track_width", 320)
         self.declare_parameter("face_track_height", 240)
         # Don't move the head until the face is at least this many pixels
@@ -351,7 +360,15 @@ class VoiceNode(Node):
         self._face_proto: str = gp("face_proto_path").value
         self._face_weights: str = gp("face_weights_path").value
         self._face_threshold: float = float(gp("face_detect_threshold").value)
-        self._face_interval: float = float(gp("face_track_interval_s").value)
+        self._face_active_interval: float = float(
+            gp("face_track_active_interval_s").value
+        )
+        self._face_idle_interval: float = float(
+            gp("face_track_idle_interval_s").value
+        )
+        # Default to idle cadence; _handle_wake bumps to active, then
+        # _return_to_idle drops back.
+        self._face_interval: float = self._face_idle_interval
         self._face_track_w: int = int(gp("face_track_width").value)
         self._face_track_h: int = int(gp("face_track_height").value)
         self._face_deadband_px: int = int(gp("face_deadband_px").value)
@@ -368,6 +385,71 @@ class VoiceNode(Node):
         # JPG bytes of the most recently detected face crop. Sent on
         # /memory/store so memory_service_node can embed it for speaker ID.
         self._latest_face_jpg: Optional[bytes] = None
+
+        # Wakeless mode: in addition to the wake-word, watch the VAD for
+        # sustained speech and capture an utterance even without "hey
+        # jarvis". STT runs locally on Parakeet; a local rule-based
+        # intent filter decides whether to actually respond or just
+        # store the episode as overheard context. Nothing leaves the
+        # device unless the filter trips.
+        # Opt-in: when on, a chatty room (TV, podcast, kids) generates
+        # a steady stream of overheard captures. Useful but loud — flip
+        # on per-launch via `enable_wakeless:=true` once tuned.
+        self.declare_parameter("enable_wakeless", False)
+        # How many ms of speech in the IDLE worker before we treat it as
+        # an utterance to capture. 400 ms is "they really started talking"
+        # — short bursts (a cough, one syllable) shouldn't fire.
+        self.declare_parameter("wakeless_min_speech_ms", 350)
+        # webrtcvad alone fires on ambient noise / distant chatter, then
+        # Parakeet correctly returns empty transcripts — wasteful loop.
+        # The ReSpeaker's AGC tends to normalise speech to a moderate
+        # level; gating at 600 keeps room hum out without making the
+        # user yell.
+        self.declare_parameter("wakeless_min_frame_rms", 600)
+        # Don't capture two wakeless utterances back-to-back; lets a
+        # turn finish and the room settle before re-arming.
+        self.declare_parameter("wakeless_cooldown_s", 5.0)
+        # After the robot finishes speaking, suppress wakeless triggers
+        # briefly so the mic doesn't capture trailing room reverb of
+        # the robot's own voice and treat it as an utterance to embed +
+        # store. The ReSpeaker's AEC handles most of this but the tail
+        # past STATE_SPEAK still leaks through occasionally.
+        self.declare_parameter("wakeless_post_speak_silence_s", 1.5)
+        # If a face was detected within this many seconds, treat any
+        # wakeless utterance as addressed to the robot — "they're
+        # looking at me, it's for me." Set to 0 to disable face-as-
+        # address (then only keyword/explicit triggers fire). Keep
+        # this tight so a face walking past doesn't make TV audio
+        # captured 4 seconds later get treated as addressed.
+        self.declare_parameter("wakeless_face_window_s", 2.0)
+        # Substrings that mark a transcript as "addressed to the robot"
+        # — anything else gets stored but not replied to.
+        self.declare_parameter(
+            "wakeless_addressed_keywords", ["jarvis", "homebot"]
+        )
+        self._enable_wakeless: bool = bool(gp("enable_wakeless").value)
+        self._wakeless_min_speech_ms: int = int(
+            gp("wakeless_min_speech_ms").value
+        )
+        self._wakeless_min_frame_rms: int = int(
+            gp("wakeless_min_frame_rms").value
+        )
+        self._wakeless_cooldown_s: float = float(
+            gp("wakeless_cooldown_s").value
+        )
+        self._wakeless_keywords: list[str] = [
+            s.lower() for s in gp("wakeless_addressed_keywords").value
+        ]
+        self._wakeless_speech_ms = 0
+        self._last_wakeless_at = 0.0
+        self._last_speak_done_at = 0.0
+        self._wakeless_post_speak_silence_s: float = float(
+            gp("wakeless_post_speak_silence_s").value
+        )
+        self._wakeless_face_window_s: float = float(
+            gp("wakeless_face_window_s").value
+        )
+        self._last_face_seen_at = 0.0
 
         # Memory: synchronous retrieve before the LLM call, fire-and-forget
         # store after the turn. Retrieval uses request-id correlation
@@ -455,6 +537,15 @@ class VoiceNode(Node):
         # Eyes idle, dim white — settles whatever state the previous run left.
         self._eyes("idle", "#888888")
         self._tilt(*self._TILT_IDLE)
+        # Center the head and tilt it up to face-height so the camera
+        # has a usable view from cycle one. Without this the lens is
+        # wherever the previous run / MCP last left it.
+        self._head(0.0, self._initial_tilt)
+        # Start the face tracker immediately at idle cadence — the head
+        # follows whoever's in view of the camera even between turns.
+        # _handle_wake bumps to active cadence; _return_to_idle drops
+        # back. No start/stop, just speed changes.
+        self._start_face_tracking()
         self.get_logger().info("voice_node ready: say 'hey jarvis'")
 
     # --- audio + ROS callbacks ---
@@ -791,7 +882,29 @@ class VoiceNode(Node):
         if best is None:
             if log_now:
                 self.get_logger().info("face: no detection")
+            # If the face has been gone for a while, drop the idle eye
+            # color back to dim grey. ~15 s feels right — long enough
+            # that a brief look-away doesn't lose the "I see you" cue,
+            # short enough that the robot doesn't keep amber-glowing
+            # at an empty room.
+            with self._state_lock:
+                if (
+                    self._state == STATE_IDLE
+                    and self._last_face_seen_at > 0
+                    and time.monotonic() - self._last_face_seen_at > 15.0
+                ):
+                    self._eyes(None, "#888888")
+                    self._last_face_seen_at = 0.0  # avoid re-spamming
             return
+        # Stamp last-seen so wakeless can treat "voice + face within
+        # N seconds" as an addressed utterance even without a keyword.
+        self._last_face_seen_at = time.monotonic()
+        # Visible "I see you" cue while idle — soft warm amber. Only
+        # while in IDLE; the wake-active states already drive their
+        # own colors (cyan / amber-thinking / green / purple).
+        with self._state_lock:
+            if self._state == STATE_IDLE:
+                self._eyes(None, "#cc8844")
         x1, y1, x2, y2 = (best * [w, h, w, h]).astype(int)
         # Crop and JPG-encode the face so memory_service can embed it
         # for speaker ID. Pad the bbox a bit (~15%) for context — the
@@ -882,9 +995,55 @@ class VoiceNode(Node):
                 rms_in_window,
                 int(np.sqrt(np.mean(frame.astype(np.int32) ** 2))),
             )
+            # Wakeless: accumulate VAD-detected speech-ms across frames.
+            # When sustained speech is detected without the wake word
+            # firing, capture an utterance silently and run the intent
+            # filter. Cooldown prevents back-to-back triggers.
+            wakeless_fired = False
+            if self._enable_wakeless and score < self._wake_threshold:
+                frame_rms = int(
+                    np.sqrt(np.mean(frame.astype(np.int32) ** 2))
+                )
+                # RMS gate: webrtcvad fires on distant chatter / room
+                # noise. Require the frame to actually be loud enough
+                # for someone-talking-near-the-mic before counting.
+                if frame_rms < self._wakeless_min_frame_rms:
+                    frame_speech_ms = 0
+                else:
+                    frame_speech_ms = self._frame_speech_ms(frame)
+                if frame_speech_ms > 0:
+                    self._wakeless_speech_ms += frame_speech_ms
+                else:
+                    # Decay on silence/quiet so brief noises don't
+                    # accumulate to threshold over minutes — but slowly
+                    # enough that normal pauses between words don't
+                    # reset the accumulator.
+                    self._wakeless_speech_ms = max(
+                        0, self._wakeless_speech_ms - 80
+                    )
+                if (
+                    self._wakeless_speech_ms >= self._wakeless_min_speech_ms
+                    and time.monotonic() - self._last_wakeless_at
+                    >= self._wakeless_cooldown_s
+                    and time.monotonic() - self._last_speak_done_at
+                    >= self._wakeless_post_speak_silence_s
+                ):
+                    wakeless_fired = True
+                    self._last_wakeless_at = time.monotonic()
+                    self._wakeless_speech_ms = 0
+
             if score >= self._wake_threshold:
                 self.get_logger().info(f"wake! score={score:.2f}")
                 self._handle_wake()
+                max_score_in_window = 0.0
+                rms_in_window = 0
+                window_start = time.monotonic()
+                self._wakeless_speech_ms = 0
+            elif wakeless_fired:
+                self.get_logger().info(
+                    f"wakeless: speech detected (peak rms={rms_in_window})"
+                )
+                self._handle_wakeless()
                 max_score_in_window = 0.0
                 rms_in_window = 0
                 window_start = time.monotonic()
@@ -895,6 +1054,112 @@ class VoiceNode(Node):
                 max_score_in_window = 0.0
                 rms_in_window = 0
                 window_start = time.monotonic()
+
+    def _frame_speech_ms(self, frame: np.ndarray) -> int:
+        """Run webrtcvad over an 80 ms openWakeWord frame in 30 ms chunks,
+        return the total speech-detected ms (0, 30, 60). Cheap; runs every
+        worker iteration when wakeless is enabled."""
+        total = 0
+        for i in range(0, len(frame) - VAD_CHUNK + 1, VAD_CHUNK):
+            chunk = frame[i : i + VAD_CHUNK]
+            try:
+                if self._vad.is_speech(chunk.tobytes(), SR):
+                    total += 30
+            except Exception:
+                return 0  # malformed frame — skip
+        return total
+
+    def _is_addressed_to_robot(self, text: str) -> bool:
+        """Local intent filter. Treats the utterance as addressed if:
+          - an explicit keyword ("jarvis"/"homebot") appears, OR
+          - a face was detected within `wakeless_face_window_s` seconds
+            (someone was looking at the robot when they spoke).
+        Errs toward NOT responding so TV / off-camera chatter is just
+        stored as overheard memory rather than echoed back."""
+        if not text:
+            return False
+        low = text.lower()
+        if any(kw in low for kw in self._wakeless_keywords):
+            return True
+        if (
+            self._wakeless_face_window_s > 0
+            and time.monotonic() - self._last_face_seen_at
+            <= self._wakeless_face_window_s
+        ):
+            return True
+        return False
+
+    def _handle_wakeless(self) -> None:
+        """Silent capture path: VAD saw sustained speech without the wake
+        word. No eye/head ack — we don't want the robot looking startled
+        every time someone talks nearby. Transcribe, decide if it's
+        addressed to us, either run a full turn or store as overheard."""
+        self._set_state(STATE_CAPTURE)
+        utt, speculated_text = self._capture_utterance()
+        if utt is None:
+            self._return_to_idle()
+            return
+        wav_path = self._write_wav(utt)
+        text = (speculated_text or self._do_stt(wav_path) or "").strip()
+        if not text:
+            self._return_to_idle()
+            return
+
+        if self._is_addressed_to_robot(text):
+            self.get_logger().info(f"wakeless [addressed]: {text!r}")
+            self._handle_addressed_capture(text, wav_path)
+            return
+
+        self.get_logger().info(f"wakeless [overheard]: {text!r}")
+        if self._enable_memory:
+            self._store_turn(text, "", "overheard", audio_path=wav_path)
+        self._return_to_idle()
+
+    def _handle_addressed_capture(
+        self, text: str, wav_path: str
+    ) -> None:
+        """Continue a wakeless-captured turn that the filter judged as
+        addressed to the robot. Same downstream pipeline as _handle_wake
+        from this point on — head pan from DOA, eye listen, memory
+        retrieve, LLM, TTS, store."""
+        # Visual ack now that we know they're talking to us.
+        doa = self._read_doa() if self._enable_head_pan else None
+        if doa is not None:
+            pan = self._doa_to_pan(doa)
+            self.get_logger().info(
+                f"DOA={doa}° → pan={pan:.1f}°, initial tilt={self._initial_tilt:+.1f}°"
+            )
+            self._head(pan, self._initial_tilt)
+            listen_tilt = (
+                (self._TILT_LISTEN_AMOUNT, 0) if pan >= 0
+                else (0, self._TILT_LISTEN_AMOUNT)
+            )
+        else:
+            listen_tilt = self._pick_listening_tilt()
+        self._latest_doa = doa
+        self._eyes("listening", "#00aaff")
+        self._tilt(*listen_tilt)
+        self._face_interval = self._face_active_interval
+
+        mem = self._retrieve_memory(text) if self._enable_memory else None
+        system_prompt = self._build_system_prompt(mem)
+        self._set_state(STATE_SPEAK)
+        route = "vision" if self._is_vision_request(text) else "llm"
+        self._eyes("speaking", "#aa44ff" if route == "vision" else "#22cc44")
+        self._tilt(*self._TILT_SPEAKING)
+        if route == "vision":
+            reply, _ = self._handle_vision_turn(text, system_prompt)
+        elif self._stream_llm:
+            reply, _ = self._stream_llm_to_tts(text, system_prompt)
+        else:
+            reply = self._do_llm(text, system_prompt) or ""
+            if reply:
+                self._do_tts(reply)
+        if reply:
+            self.get_logger().info(f"reply: {reply!r}")
+            if self._enable_memory:
+                self._store_turn(text, reply, route, audio_path=wav_path)
+        self._return_to_idle()
 
     def _handle_wake(self) -> None:
         t_wake = time.monotonic()
@@ -921,10 +1186,9 @@ class VoiceNode(Node):
         self._latest_doa = doa  # stash for the memory store at turn end
         self._eyes("listening", "#00aaff")
         self._tilt(*listen_tilt)
-        # Start continuous face tracking — refines DOA's coarse pan with
-        # the camera and keeps the head locked on the user as they move
-        # through the conversation. Stops in _return_to_idle.
-        self._start_face_tracking()
+        # Face tracker is already running at idle cadence; bump it to
+        # active so it follows the user more responsively during the turn.
+        self._face_interval = self._face_active_interval
         self._set_state(STATE_CAPTURE)
         # NOTE: we deliberately do NOT drain the audio queue here. Draining
         # discards the ~600–800 ms of frames buffered behind openWakeWord's
@@ -1013,14 +1277,22 @@ class VoiceNode(Node):
         self._return_to_idle()
 
     def _return_to_idle(self) -> None:
+        # Stamp the moment we stop speaking so the wakeless trigger can
+        # suppress for a short post-speak window — keeps the mic from
+        # picking up the room reverb of the robot's own voice and
+        # treating it as a new utterance.
+        self._last_speak_done_at = time.monotonic()
         self._set_state(STATE_IDLE)
         self._eyes("idle", "#888888")
         # Slight sleepy droop while waiting for the next wake — gives the
         # robot a relaxed-at-rest look instead of staring straight ahead.
         self._tilt(*self._TILT_IDLE)
-        # Stop face tracking BEFORE recentering so the tracker doesn't
-        # immediately undo the recenter on its last cycle.
-        self._stop_face_tracking()
+        # Drop the face tracker back to idle cadence. We keep tracking
+        # so the head still follows people when no one's mid-conversation
+        # with the robot — just slower so we don't spam the camera bus.
+        self._face_interval = self._face_idle_interval
+        # Recenter the head at the start of idle. The face tracker will
+        # immediately start nudging it again if someone's in view.
         self._head(0.0, 0.0)
         self._drain_queue()
         self._preroll.clear()
@@ -1638,6 +1910,7 @@ class VoiceNode(Node):
 
     def destroy_node(self) -> bool:
         self._stop.set()
+        self._stop_face_tracking()
         try:
             self._stream.stop()
             self._stream.close()
