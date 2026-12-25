@@ -1,7 +1,9 @@
-"""UDP listener that maps incoming JSON commands to AppState mutations.
+"""Serial listener that maps incoming JSON commands to AppState mutations.
 
-Wire format: one JSON object per UDP datagram, optionally newline-terminated.
-Invalid messages are logged at WARNING and dropped — never crash the renderer.
+Wire format: one JSON object per line, newline-terminated, read from a
+CDC ACM USB-gadget serial device (typically /dev/ttyGS0) exposed to the
+Jetson over the same USB cable that powers the Pi. Invalid messages are
+logged at WARNING and dropped — never crash the renderer.
 
 Thread safety: each AppState attribute write is atomic under CPython's GIL,
 and the renderer only reads (never modifies) state shape from outside its
@@ -12,8 +14,8 @@ from __future__ import annotations
 
 import json
 import logging
-import socket
 import threading
+import time
 from typing import Any
 
 from . import config
@@ -82,46 +84,61 @@ def apply_command(app_state: AppState, cmd: dict[str, Any]) -> None:
 def _listener_loop(
     app_state: AppState,
     stop_event: threading.Event,
-    host: str,
-    port: int,
+    device: str,
 ) -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((host, port))
-    sock.settimeout(0.5)
-    LOG.info("UDP listener bound to %s:%d", host, port)
-    try:
-        while not stop_event.is_set():
+    # Open lazily and reopen on disconnect. The Jetson cable might not be
+    # plugged in at every boot (dev mode), and a USB renumeration on the
+    # host side will close our end — we shouldn't crash the renderer.
+    while not stop_event.is_set():
+        try:
+            f = open(device, "rb", buffering=0)
+        except OSError as e:
+            LOG.warning("eye serial %s unavailable (%s); retrying in 2s", device, e)
+            time.sleep(2.0)
+            continue
+        LOG.info("eye serial listener bound to %s", device)
+        try:
+            buf = b""
+            while not stop_event.is_set():
+                # Non-blocking-ish read: rely on the host writing newline-
+                # framed JSON. readline() blocks until \n or EOF.
+                line = f.readline()
+                if not line:
+                    # EOF — host closed the port. Reopen.
+                    LOG.info("eye serial %s closed by host; reopening", device)
+                    break
+                buf = line.strip()
+                if not buf:
+                    continue
+                try:
+                    cmd = json.loads(buf.decode("utf-8", errors="replace"))
+                    if not isinstance(cmd, dict):
+                        raise ValueError("payload is not a JSON object")
+                    apply_command(app_state, cmd)
+                    LOG.debug("applied %s", cmd)
+                except (json.JSONDecodeError, ValueError) as e:
+                    LOG.warning("ignoring bad command %r (%s)", buf, e)
+        except OSError as e:
+            LOG.warning("eye serial read error on %s: %s; reopening", device, e)
+        finally:
             try:
-                data, addr = sock.recvfrom(2048)
-            except TimeoutError:
-                continue
-            line = data.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
-            try:
-                cmd = json.loads(line)
-                if not isinstance(cmd, dict):
-                    raise ValueError("payload is not a JSON object")
-                apply_command(app_state, cmd)
-                LOG.debug("applied %s from %s", cmd, addr)
-            except (json.JSONDecodeError, ValueError) as e:
-                LOG.warning("ignoring bad command from %s: %r (%s)", addr, line, e)
-    finally:
-        sock.close()
+                f.close()
+            except Exception:
+                pass
+            # Brief settle before reopen to avoid a tight retry loop.
+            time.sleep(0.5)
 
 
 def start_listener(
     app_state: AppState,
-    host: str = config.UDP_HOST,
-    port: int = config.UDP_PORT,
+    device: str = config.SERIAL_DEVICE,
 ) -> tuple[threading.Thread, threading.Event]:
-    """Spawn a daemon thread running the UDP listener. Returns (thread, stop_event)."""
+    """Spawn a daemon thread running the serial listener. Returns (thread, stop_event)."""
     stop = threading.Event()
     thread = threading.Thread(
         target=_listener_loop,
-        args=(app_state, stop, host, port),
-        name="eyes-udp-listener",
+        args=(app_state, stop, device),
+        name="eyes-serial-listener",
         daemon=True,
     )
     thread.start()

@@ -1,7 +1,7 @@
 """Animation main loop.
 
-Single-process design: a daemon thread runs the UDP protocol listener and
-mutates `AppState`; the main thread renders frames at TARGET_FPS and pushes
+Single-process design: a daemon thread runs the serial protocol listener
+and mutates `AppState`; the main thread renders frames at TARGET_FPS and pushes
 them to the GC9A01 displays via SPI (or, in `--headless-frames` mode, dumps
 PNGs to disk for visual inspection without hardware).
 """
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-listener",
         action="store_true",
-        help="Skip starting the UDP listener (useful for offline testing).",
+        help="Skip starting the serial listener (useful for offline testing).",
     )
     parser.add_argument(
         "--state",

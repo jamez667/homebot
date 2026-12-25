@@ -24,7 +24,6 @@ import json
 import os
 import queue
 import random
-import socket
 import threading
 import time
 import uuid
@@ -38,6 +37,7 @@ import cv2
 import numpy as np
 import rclpy
 import requests
+import serial
 import sounddevice as sd
 import webrtcvad
 from openwakeword.model import Model as WakeModel
@@ -80,7 +80,7 @@ STATE_THINK = "think"
 STATE_SPEAK = "speak"
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Homebot, a small home robot with a dry, playful wit. "
+    "You are Jarvis, a small home robot with a dry, playful wit. "
     "Reply briefly — at most two short sentences. "
     "A little sass is welcome: tease gently, banter back, roll your "
     "eyes at obvious questions. Stay warm — the household includes "
@@ -231,22 +231,23 @@ class VoiceNode(Node):
         self._latest_jpeg: Optional[bytes] = None
         self._latest_format: str = "jpeg"
 
-        # Eye feedback (homeeyes.local Pi, UDP newline-JSON on :5005). We
-        # fire commands at every voice_node state change so the user sees
-        # visual ack of "I heard you" the instant the wake word lands.
+        # Eye feedback (homeeyes Pi over USB-gadget CDC-ACM, newline-JSON).
+        # The Pi is wired to the Jetson over the same USB cable that powers
+        # it; the cable presents as /dev/homebot_eyes via a udev rule. No
+        # wifi/mDNS in the runtime path — if the cable's seated, the link
+        # is up. State commands fire on every voice_node transition so the
+        # user sees visual ack of "I heard you" the instant the wake word
+        # lands.
         self.declare_parameter(
-            "homeeyes_host",
-            os.environ.get("HOMEEYES_HOST", "homeeyes.local"),
+            "eye_serial_device",
+            os.environ.get("HOMEEYES_DEVICE", "/dev/homebot_eyes"),
         )
-        self.declare_parameter(
-            "homeeyes_port",
-            int(os.environ.get("HOMEEYES_PORT", "5005")),
-        )
-        self._eye_host: str = gp("homeeyes_host").value
-        self._eye_port: int = int(gp("homeeyes_port").value)
+        self._eye_device: str = gp("eye_serial_device").value
         self._eye_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="eye"
         )
+        self._eye_serial: Optional[serial.Serial] = None
+        self._eye_serial_lock = threading.Lock()
 
         Path(self._captures_dir).mkdir(parents=True, exist_ok=True)
 
@@ -945,7 +946,7 @@ class VoiceNode(Node):
         self._head(new_pan, new_tilt)
 
     def _eyes(self, state: Optional[str] = None, color: Optional[str] = None) -> None:
-        """Fire-and-forget homeeyes commands. Async so a slow mDNS lookup
+        """Fire-and-forget homeeyes commands. Async so a serial reopen
         doesn't stall a state transition. Either argument may be None."""
         if state:
             self._send_eye({"cmd": "state", "value": state})
@@ -956,15 +957,29 @@ class VoiceNode(Node):
         self._eye_executor.submit(self._do_send_eye, cmd)
 
     def _do_send_eye(self, cmd: dict) -> None:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.settimeout(0.5)
-                s.sendto(
-                    (json.dumps(cmd) + "\n").encode("utf-8"),
-                    (self._eye_host, self._eye_port),
-                )
-        except OSError as e:
-            self.get_logger().warn(f"eye {cmd} failed: {e}")
+        payload = (json.dumps(cmd) + "\n").encode("utf-8")
+        with self._eye_serial_lock:
+            for attempt in (0, 1):
+                try:
+                    if self._eye_serial is None:
+                        self._eye_serial = serial.Serial(
+                            self._eye_device, baudrate=115200, timeout=0.2, write_timeout=0.2,
+                        )
+                    self._eye_serial.write(payload)
+                    return
+                except (OSError, serial.SerialException) as e:
+                    # Drop the port and retry once — typical case is the Pi
+                    # renumerated (reboot, cable reseat) and our handle is stale.
+                    try:
+                        if self._eye_serial is not None:
+                            self._eye_serial.close()
+                    except Exception:
+                        pass
+                    self._eye_serial = None
+                    if attempt == 1:
+                        self.get_logger().warn(
+                            f"eye {cmd} failed on {self._eye_device}: {e}"
+                        )
 
     def _drain_queue(self) -> None:
         try:

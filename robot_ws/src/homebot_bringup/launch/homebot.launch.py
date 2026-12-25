@@ -65,7 +65,7 @@ def generate_launch_description() -> LaunchDescription:
             _bool_arg("voice_loop", "true", "Run voice_node (wake-word -> STT -> LLM -> TTS)"),
             _bool_arg("memory", "true", "Run memory_service_node (SQLite + sqlite-vec)"),
             _bool_arg("mcp", "true", "Run MCP server on 0.0.0.0:8765"),
-            _bool_arg("head", "false", "Run head_node servo_node (Waveshare adapter)"),
+            _bool_arg("head", "true", "Run head_node servo_node (Waveshare adapter)"),
             _bool_arg("body", "false", "Run body_node serial_bridge_node (Pico)"),
             # Perception
             IncludeLaunchDescription(

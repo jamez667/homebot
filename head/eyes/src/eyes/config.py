@@ -28,8 +28,11 @@ DISPLAY_HEIGHT: int = 240
 LEFT_DISPLAY_ROTATION_DEG: int = 90
 RIGHT_DISPLAY_ROTATION_DEG: int = 270
 
-UDP_HOST: str = "0.0.0.0"
-UDP_PORT: int = 5005
+# Eye commands arrive over a USB-gadget CDC-ACM serial device exposed by
+# the Pi to the Jetson — same physical cable that powers the Pi. No wifi
+# or routing involved; if the cable is plugged in, the link is up. The
+# device name is fixed by the g_serial driver; rare to override.
+SERIAL_DEVICE: str = "/dev/ttyGS0"
 
 TARGET_FPS: int = 30
 

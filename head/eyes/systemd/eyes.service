@@ -7,7 +7,7 @@ Wants=network.target
 Type=simple
 User=jcnash
 Group=jcnash
-SupplementaryGroups=spi gpio
+SupplementaryGroups=spi gpio dialout
 WorkingDirectory=/home/jcnash/homebot/head/eyes
 # Export hardware-PWM channels 0 (GPIO 18) and 1 (GPIO 19) and hand
 # ownership to the gpio group so the renderer (running as jcnash) can

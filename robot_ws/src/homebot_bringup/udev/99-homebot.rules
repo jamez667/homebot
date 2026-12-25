@@ -30,3 +30,10 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0018", \
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", \
     ATTRS{serial}=="5B14031981", \
     MODE:="0666", GROUP:="dialout", SYMLINK+="homebot_head_bus"
+
+# homeeyes Pi Zero running USB-gadget CDC-ACM (g_serial use_acm=1). The
+# Linux gadget driver presents the default Linux Foundation vendor IDs
+# 0525:a4a7. Same USB cable as power, so as long as the Pi is plugged in
+# and booted, this device shows up.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0525", ATTRS{idProduct}=="a4a7", \
+    MODE:="0660", GROUP:="dialout", SYMLINK+="homebot_eyes"
